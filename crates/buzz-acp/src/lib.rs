@@ -1233,7 +1233,7 @@ fn eligible_reset_principal(
         && raw_author == effective_author
 }
 
-fn human_member_and_profile(
+pub(crate) fn human_member_and_profile(
     author: &str,
     owner: Option<&str>,
     members: &serde_json::Value,

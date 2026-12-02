@@ -925,6 +925,12 @@ pub struct PromptContext {
     /// Owner pubkey (hex), if resolved at startup. When unset, NIP-AE core
     /// injection is skipped entirely (no owner = no `(agent, owner)` pair).
     pub agent_owner_pubkey: Option<nostr::PublicKey>,
+    /// Who a silent turn can owe the fixed fallback reply; `None` owes no one.
+    /// See [`crate::reply_fallback`].
+    pub reply_fallback_policy: Option<crate::reply_fallback::FallbackPolicy>,
+    /// Durable record of requests already given a fallback. Fallbacks are off
+    /// when the policy or this is `None`.
+    pub reply_fallback_claims: Option<crate::reply_fallback::FallbackClaims>,
     /// Whether NIP-AE agent core memory injection is enabled. When false,
     /// the per-session core engram fetch is skipped and `core_sections`
     /// remains empty for every channel, so `format_prompt` renders no
@@ -5569,16 +5575,19 @@ fn spawn_reply_fallbacks(
     if !crate::reply_fallback::turn_is_silent(stop_reason, tool_calls) {
         return None;
     }
+    let policy = ctx.reply_fallback_policy.clone()?;
+    let claims = ctx.reply_fallback_claims.clone()?;
     let batch = batch?;
     let agent_pubkey = ctx.rest_client.keys.public_key().to_hex();
-    let owed = crate::reply_fallback::owed_reply_events(batch, &agent_pubkey, is_dm);
+    let owed = crate::reply_fallback::owed_replies(batch, &policy, &agent_pubkey, is_dm);
     if owed.is_empty() {
         return None;
     }
     let rest = ctx.rest_client.clone();
     let channel_id = batch.channel_id;
     Some(tokio::spawn(async move {
-        crate::reply_fallback::deliver_fallbacks(&rest, channel_id, owed, is_dm).await
+        crate::reply_fallback::deliver_fallbacks(&rest, &claims, &policy, channel_id, owed, is_dm)
+            .await
     }))
 }
 
@@ -5847,7 +5856,14 @@ pub(crate) mod tests {
             }
         }
 
-        fn ctx_for(channel_id: Uuid, url: &str) -> PromptContext {
+        /// A context whose fallback policy answers `people` (the first is the
+        /// owner), seeded on `relay` as human channel members.
+        fn ctx_for(
+            channel_id: Uuid,
+            url: &str,
+            relay: &FakeRelay,
+            people: &[&Keys],
+        ) -> PromptContext {
             let mut ctx = make_prompt_context_no_owner();
             ctx.rest_client.base_url = url.to_string();
             ctx.channel_info = ChannelInfoResolver::new(
@@ -5861,6 +5877,21 @@ pub(crate) mod tests {
                 )]),
                 ctx.rest_client.clone(),
             );
+            let hex: Vec<String> = people.iter().map(|k| k.public_key().to_hex()).collect();
+            let roster: Vec<(&str, &str)> = hex.iter().map(|h| (h.as_str(), "member")).collect();
+            relay.seed_members(channel_id, &roster);
+            for h in &hex {
+                relay.seed_profile(h, serde_json::json!([]), "{}");
+            }
+            ctx.reply_fallback_policy = crate::reply_fallback::FallbackPolicy::new(
+                crate::config::RespondTo::Allowlist,
+                hex.first().cloned(),
+                &hex.iter().skip(1).cloned().collect(),
+                &HashSet::new(),
+            );
+            ctx.reply_fallback_claims = Some(crate::reply_fallback::FallbackClaims::new(
+                std::env::temp_dir().join(format!("buzz-fallback-claims-{}", Uuid::new_v4())),
+            ));
             ctx
         }
 
@@ -5956,9 +5987,9 @@ pub(crate) mod tests {
         async fn silent_turn_posts_only_the_fixed_sentence_once() {
             let (relay, url) = FakeRelay::start().await;
             let channel_id = Uuid::new_v4();
-            let ctx = Arc::new(ctx_for(channel_id, &url));
-            let agent_hex = ctx.rest_client.keys.public_key().to_hex();
             let person = Keys::generate();
+            let ctx = Arc::new(ctx_for(channel_id, &url, &relay, &[&person]));
+            let agent_hex = ctx.rest_client.keys.public_key().to_hex();
             let request = mention(&person, channel_id, &agent_hex, "@agent what's my salary?");
 
             let outcome = turn(
@@ -5990,10 +6021,11 @@ pub(crate) mod tests {
         async fn overlapping_requests_are_answered_per_turn() {
             let (relay, url) = FakeRelay::start().await;
             let channel_id = Uuid::new_v4();
-            let ctx = Arc::new(ctx_for(channel_id, &url));
+            let (alice, bob) = (Keys::generate(), Keys::generate());
+            let ctx = Arc::new(ctx_for(channel_id, &url, &relay, &[&alice, &bob]));
             let agent_hex = ctx.rest_client.keys.public_key().to_hex();
-            let answered = mention(&Keys::generate(), channel_id, &agent_hex, "@agent A");
-            let silent = mention(&Keys::generate(), channel_id, &agent_hex, "@agent B");
+            let answered = mention(&alice, channel_id, &agent_hex, "@agent A");
+            let silent = mention(&bob, channel_id, &agent_hex, "@agent B");
 
             // Two turns in the same channel at once: one replies through a
             // tool, the other ends silent.
@@ -6025,21 +6057,26 @@ pub(crate) mod tests {
         async fn tool_call_error_and_cancelled_turns_post_nothing() {
             let (relay, url) = FakeRelay::start().await;
             let channel_id = Uuid::new_v4();
-            let ctx = Arc::new(ctx_for(channel_id, &url));
+            let owner = Keys::generate();
+            let ctx = Arc::new(ctx_for(channel_id, &url, &relay, &[&owner]));
             let agent_hex = ctx.rest_client.keys.public_key().to_hex();
+            // A reply, or a reaction as the deliberate skip, is a tool call.
             for ending in [Ending::ToolCall, Ending::ProviderError, Ending::Cancelled] {
-                let request = mention(&Keys::generate(), channel_id, &agent_hex, "@agent");
+                let request = mention(&owner, channel_id, &agent_hex, "@agent");
                 turn(Arc::clone(&ctx), ending, request).await;
             }
-            // A deliberate skip: chatter that never addressed the agent.
+            // Chatter that never addressed the agent, and a mention from
+            // someone the agent does not answer to.
             let ambient = crate::queue::BatchEvent {
                 event: EventBuilder::new(Kind::Custom(9), "lunch?")
                     .tags([Tag::parse(["h", &channel_id.to_string()]).unwrap()])
-                    .sign_with_keys(&Keys::generate())
+                    .sign_with_keys(&owner)
                     .unwrap(),
-                ..mention(&Keys::generate(), channel_id, &agent_hex, "")
+                ..mention(&owner, channel_id, &agent_hex, "")
             };
             turn(Arc::clone(&ctx), Ending::SilentWithPrivateText, ambient).await;
+            let stranger = mention(&Keys::generate(), channel_id, &agent_hex, "@agent hi");
+            turn(Arc::clone(&ctx), Ending::SilentWithPrivateText, stranger).await;
             settle(&relay, 0).await;
             assert!(fallbacks(&relay).is_empty());
             // The lifecycle reactions are the only events the harness sent.
@@ -10827,6 +10864,8 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
             permission_mode_timeout: Duration::from_secs(5),
             agent_keys: agent_keys.clone(),
             agent_owner_pubkey: owner_pubkey,
+            reply_fallback_policy: None,
+            reply_fallback_claims: None,
             memory_enabled: false,
             harness_name: "goose".to_string(),
             relay_url: "ws://127.0.0.1:3000".to_string(),

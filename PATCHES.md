@@ -10,6 +10,7 @@ It carries only the patches needed for customer-scoped managed agents:
 | Opt-in strict author allowlist (`c7820a7eb`, `895d7d4f7`) | [block/buzz#8278](https://github.com/block/buzz/pull/8278) | Rebase onto an upstream sprig image that includes the strict policy and its required gate construction. |
 | Treat private channels as channels at the author gate (acceptance follow-up) | [block/buzz#8278](https://github.com/block/buzz/pull/8278) | Rebase onto the upstream gate once #8278 includes the private-channel fix. |
 | Cap consecutive teammate triggers on admitted authors (top-level by channel, replies by thread), including edits; configure permission-mode setup timeout (`f828e8b98`, `5db0725bd`, `c3709023a`, `7048ff25f`, `9c0625e91`), and count every teammate-authored event that matched a subscription rule, whatever its kind | [block/buzz#8348](https://github.com/block/buzz/pull/8348) | Rebase onto upstream once #8348 ships; remove the Kettle fork patch and keep Kettle's opt-in env only. |
+| Post a fixed fallback reply when a turn ends normally with no tool call and leaves a person's mention or DM unanswered (Kettle #466) | block/buzz PR pending | Rebase onto upstream once the fallback ships; drop this patch if upstream declines it and Kettle replaces it. |
 
 The default author policy remains unchanged. Kettle opts managed agents into strict mode through `BUZZ_ACP_STRICT_ALLOWLIST=true`; BYO agents do not set it.
 For the loop cap, top-level teammate posts share a channel counter and replies
@@ -24,3 +25,15 @@ earlier fixed list (`9`, `40003`, `45001`, `45003`) missed stream reminders
 default mention rule, so a teammate could still start or steer a turn with one
 after the cap was spent. Resets still come only from kinds `9`, `45001` and
 `45003` by an admitted human.
+
+The silent-turn fallback (Kettle #466) posts only the fixed sentence "I didn't
+produce a reply to your request. Could you try again?" and never the model's
+unsent text. It fires after a natural `end_turn` with zero ACP `tool_call`
+updates, for kind 9 / 40002 messages from a person (no NIP-OA `auth` tag) that
+mention the agent or arrive in a DM. It replies in the trigger's thread, tags
+the author, and carries `["reply-fallback", <trigger id>]`; before posting it
+looks for its own earlier fallback for that trigger (fail closed when the relay
+cannot be read), and a lost publish acknowledgement is reconciled by event id
+before any resend. A person's message that politely closes a conversation
+("thanks") and is left silent also gets the sentence; the base prompt asks the
+agent to react instead, and a reaction is a tool call.

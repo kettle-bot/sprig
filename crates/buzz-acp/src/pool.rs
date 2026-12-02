@@ -3412,6 +3412,13 @@ pub async fn run_prompt_task(
                             &source,
                             &control_signal,
                         );
+                        spawn_reply_fallbacks(
+                            &ctx,
+                            &StopReason::EndTurn,
+                            agent.acp.turn_tool_calls(),
+                            batch.as_ref(),
+                            prompt_is_dm,
+                        );
                         let usage = agent.acp.take_turn_usage();
                         publish_agent_turn_metric(
                             &ctx,
@@ -3485,6 +3492,14 @@ pub async fn run_prompt_task(
                 );
                 agent.state.invalidate(&source);
             }
+
+            spawn_reply_fallbacks(
+                &ctx,
+                &stop_reason,
+                agent.acp.turn_tool_calls(),
+                batch.as_ref(),
+                prompt_is_dm,
+            );
 
             let core_stop = acp_stop_to_core(&stop_reason);
             let usage = agent.acp.take_turn_usage();
@@ -5539,6 +5554,34 @@ pub(crate) async fn reaction_add(rest: &crate::relay::RestClient, event_id: &str
     }
 }
 
+/// After a turn that ended without starting any tool call, post the fixed
+/// fallback for each person it left unanswered. See [`crate::reply_fallback`].
+///
+/// Runs in the background so the agent is handed back at once; a turn that
+/// owes nothing spawns nothing.
+fn spawn_reply_fallbacks(
+    ctx: &PromptContext,
+    stop_reason: &StopReason,
+    tool_calls: u32,
+    batch: Option<&FlushBatch>,
+    is_dm: bool,
+) -> Option<tokio::task::JoinHandle<Vec<crate::reply_fallback::FallbackOutcome>>> {
+    if !crate::reply_fallback::turn_is_silent(stop_reason, tool_calls) {
+        return None;
+    }
+    let batch = batch?;
+    let agent_pubkey = ctx.rest_client.keys.public_key().to_hex();
+    let owed = crate::reply_fallback::owed_reply_events(batch, &agent_pubkey, is_dm);
+    if owed.is_empty() {
+        return None;
+    }
+    let rest = ctx.rest_client.clone();
+    let channel_id = batch.channel_id;
+    Some(tokio::spawn(async move {
+        crate::reply_fallback::deliver_fallbacks(&rest, channel_id, owed, is_dm).await
+    }))
+}
+
 /// Best-effort: post a visible failure notice (kind:9) to a channel after a
 /// batch is dead-lettered. Replies into the thread of `thread_tags` when the
 /// triggering event was threaded. Errors are logged and swallowed — the
@@ -5736,6 +5779,271 @@ pub(crate) mod tests {
             command: "buzz-dev-mcp".into(),
             args: vec![],
             env: vec![],
+        }
+    }
+
+    /// The production turn path, end to end: a real `run_prompt_task` against
+    /// a scripted ACP agent and an in-process relay.
+    mod reply_fallback_turns {
+        use super::*;
+        use crate::reply_fallback::fake_relay::FakeRelay;
+        use crate::reply_fallback::{FALLBACK_TAG, FALLBACK_TEXT};
+
+        /// How the scripted agent ends each prompt.
+        #[derive(Clone, Copy)]
+        enum Ending {
+            /// Text only (with a private detail), then `end_turn`.
+            SilentWithPrivateText,
+            /// One tool call, then `end_turn`.
+            ToolCall,
+            /// A provider error.
+            ProviderError,
+            /// `end_turn` after a cancellation.
+            Cancelled,
+        }
+
+        const PRIVATE: &str = "PRIVATE-owner-salary-42";
+
+        fn script(ending: Ending) -> String {
+            let update = |u: &str| {
+                format!(
+                    r#"printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"live-session","update":{u}}}}}'"#
+                )
+            };
+            let body = match ending {
+                Ending::SilentWithPrivateText => format!(
+                    "{}\n  printf '%s\\n' \"{{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":$count,\\\"result\\\":{{\\\"stopReason\\\":\\\"end_turn\\\"}}}}\"",
+                    update(&format!(
+                        r#"{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Answer: {PRIVATE}"}}}}"#
+                    ))
+                ),
+                Ending::ToolCall => format!(
+                    "{}\n  printf '%s\\n' \"{{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":$count,\\\"result\\\":{{\\\"stopReason\\\":\\\"end_turn\\\"}}}}\"",
+                    update(r#"{"sessionUpdate":"tool_call","toolCallId":"t1","title":"dev__shell","kind":"other","status":"pending"}"#)
+                ),
+                Ending::ProviderError => "printf '%s\\n' \"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":$count,\\\"error\\\":{\\\"code\\\":-32000,\\\"message\\\":\\\"provider 503\\\"}}\"".into(),
+                Ending::Cancelled => "printf '%s\\n' \"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":$count,\\\"result\\\":{\\\"stopReason\\\":\\\"cancelled\\\"}}\"".into(),
+            };
+            format!("count=0\nwhile IFS= read -r line; do\n  {body}\n  count=$((count + 1))\ndone")
+        }
+
+        fn mention(
+            person: &Keys,
+            channel_id: Uuid,
+            agent_hex: &str,
+            text: &str,
+        ) -> crate::queue::BatchEvent {
+            crate::queue::BatchEvent {
+                edit: None,
+                event: EventBuilder::new(Kind::Custom(9), text)
+                    .tags([
+                        Tag::parse(["h", &channel_id.to_string()]).unwrap(),
+                        Tag::parse(["p", agent_hex]).unwrap(),
+                    ])
+                    .sign_with_keys(person)
+                    .unwrap(),
+                prompt_tag: "@mention".into(),
+                received_at: std::time::Instant::now(),
+            }
+        }
+
+        fn ctx_for(channel_id: Uuid, url: &str) -> PromptContext {
+            let mut ctx = make_prompt_context_no_owner();
+            ctx.rest_client.base_url = url.to_string();
+            ctx.channel_info = ChannelInfoResolver::new(
+                HashMap::from([(
+                    channel_id,
+                    crate::relay::ChannelInfo {
+                        name: "general".into(),
+                        channel_type: "stream".into(),
+                        description: None,
+                    },
+                )]),
+                ctx.rest_client.clone(),
+            );
+            ctx
+        }
+
+        async fn turn(
+            ctx: Arc<PromptContext>,
+            ending: Ending,
+            event: crate::queue::BatchEvent,
+        ) -> PromptOutcome {
+            let channel_id = Uuid::parse_str(
+                event
+                    .event
+                    .tags
+                    .iter()
+                    .find(|t| t.as_slice()[0] == "h")
+                    .unwrap()
+                    .as_slice()[1]
+                    .as_str(),
+            )
+            .unwrap();
+            let acp = AcpClient::spawn("bash", &["-c".into(), script(ending)], &[], false)
+                .await
+                .expect("spawn scripted ACP");
+            let mut agent = OwnedAgent {
+                index: 0,
+                acp,
+                state: SessionState::default(),
+                model_capabilities: None,
+                desired_model: None,
+                model_overridden: false,
+                desired_model_request_id: None,
+                desired_model_pending_ack: false,
+                startup_effort: None,
+                agent_name: "fallback-test-agent".into(),
+                goose_system_prompt_supported: None,
+                protocol_version: 1,
+            };
+            agent
+                .state
+                .sessions
+                .insert(conv(channel_id), "live-session".into());
+            agent
+                .state
+                .deliveries
+                .insert(conv(channel_id), ChannelDeliveryState::default());
+            let batch = FlushBatch {
+                channel_id,
+                scope: conv(channel_id),
+                events: vec![event],
+                cancelled_events: vec![],
+                cancel_reason: None,
+            };
+            let (result_tx, mut result_rx) = mpsc::unbounded_channel();
+            run_prompt_task(
+                agent,
+                Some(batch),
+                None,
+                ctx,
+                result_tx,
+                None,
+                "t".into(),
+                Default::default(),
+            )
+            .await;
+            let mut result = result_rx.recv().await.expect("prompt result");
+            result.agent.acp.shutdown().await;
+            result.outcome
+        }
+
+        fn fallbacks(relay: &FakeRelay) -> Vec<serde_json::Value> {
+            relay
+                .events()
+                .into_iter()
+                .filter(|e| {
+                    e["tags"]
+                        .as_array()
+                        .is_some_and(|tags| tags.iter().any(|t| t[0] == FALLBACK_TAG))
+                })
+                .collect()
+        }
+
+        /// Wait until the background fallback for this turn has had its
+        /// chance to post.
+        async fn settle(relay: &FakeRelay, expected: usize) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while fallbacks(relay).len() < expected && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            // Long enough for an unexpected extra post to land.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+
+        #[tokio::test]
+        async fn silent_turn_posts_only_the_fixed_sentence_once() {
+            let (relay, url) = FakeRelay::start().await;
+            let channel_id = Uuid::new_v4();
+            let ctx = Arc::new(ctx_for(channel_id, &url));
+            let agent_hex = ctx.rest_client.keys.public_key().to_hex();
+            let person = Keys::generate();
+            let request = mention(&person, channel_id, &agent_hex, "@agent what's my salary?");
+
+            let outcome = turn(
+                Arc::clone(&ctx),
+                Ending::SilentWithPrivateText,
+                request.clone(),
+            )
+            .await;
+            assert!(matches!(outcome, PromptOutcome::Ok(StopReason::EndTurn)));
+            settle(&relay, 1).await;
+
+            let posted = fallbacks(&relay);
+            assert_eq!(posted.len(), 1);
+            assert_eq!(posted[0]["content"], FALLBACK_TEXT);
+            let all = serde_json::to_string(&relay.events()).unwrap();
+            assert!(
+                !all.contains(PRIVATE),
+                "unsent model text must never be published"
+            );
+
+            // The same request delivered again and left silent again is
+            // still answered once.
+            turn(Arc::clone(&ctx), Ending::SilentWithPrivateText, request).await;
+            settle(&relay, 1).await;
+            assert_eq!(fallbacks(&relay).len(), 1);
+        }
+
+        #[tokio::test]
+        async fn overlapping_requests_are_answered_per_turn() {
+            let (relay, url) = FakeRelay::start().await;
+            let channel_id = Uuid::new_v4();
+            let ctx = Arc::new(ctx_for(channel_id, &url));
+            let agent_hex = ctx.rest_client.keys.public_key().to_hex();
+            let answered = mention(&Keys::generate(), channel_id, &agent_hex, "@agent A");
+            let silent = mention(&Keys::generate(), channel_id, &agent_hex, "@agent B");
+
+            // Two turns in the same channel at once: one replies through a
+            // tool, the other ends silent.
+            let (a, b) = tokio::join!(
+                turn(Arc::clone(&ctx), Ending::ToolCall, answered.clone()),
+                turn(
+                    Arc::clone(&ctx),
+                    Ending::SilentWithPrivateText,
+                    silent.clone()
+                ),
+            );
+            assert!(matches!(a, PromptOutcome::Ok(StopReason::EndTurn)));
+            assert!(matches!(b, PromptOutcome::Ok(StopReason::EndTurn)));
+            settle(&relay, 1).await;
+
+            let posted = fallbacks(&relay);
+            assert_eq!(posted.len(), 1);
+            let answers: Vec<&str> = posted[0]["tags"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|t| t[0] == FALLBACK_TAG)
+                .filter_map(|t| t[1].as_str())
+                .collect();
+            assert_eq!(answers, [silent.event.id.to_hex()]);
+        }
+
+        #[tokio::test]
+        async fn tool_call_error_and_cancelled_turns_post_nothing() {
+            let (relay, url) = FakeRelay::start().await;
+            let channel_id = Uuid::new_v4();
+            let ctx = Arc::new(ctx_for(channel_id, &url));
+            let agent_hex = ctx.rest_client.keys.public_key().to_hex();
+            for ending in [Ending::ToolCall, Ending::ProviderError, Ending::Cancelled] {
+                let request = mention(&Keys::generate(), channel_id, &agent_hex, "@agent");
+                turn(Arc::clone(&ctx), ending, request).await;
+            }
+            // A deliberate skip: chatter that never addressed the agent.
+            let ambient = crate::queue::BatchEvent {
+                event: EventBuilder::new(Kind::Custom(9), "lunch?")
+                    .tags([Tag::parse(["h", &channel_id.to_string()]).unwrap()])
+                    .sign_with_keys(&Keys::generate())
+                    .unwrap(),
+                ..mention(&Keys::generate(), channel_id, &agent_hex, "")
+            };
+            turn(Arc::clone(&ctx), Ending::SilentWithPrivateText, ambient).await;
+            settle(&relay, 0).await;
+            assert!(fallbacks(&relay).is_empty());
+            // The lifecycle reactions are the only events the harness sent.
+            assert!(relay.events().iter().all(|e| e["kind"] != 9));
         }
     }
 

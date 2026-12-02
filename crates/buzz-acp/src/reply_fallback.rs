@@ -102,8 +102,9 @@ impl FallbackPolicy {
     /// `respond_to` allowlist (a Kettle team agent's human, whose harness
     /// owner is Kettle's managed key), else the owner. None when ambiguous.
     pub(crate) fn final_text_reader(&self) -> Option<&str> {
+        // Fail closed: never fall back to the harness owner, which on a
+        // Kettle team is Kettle's managed key, not a person.
         match self.allowlist.len() {
-            0 => self.owner.as_deref(),
             1 => self.allowlist.iter().next().map(String::as_str),
             _ => None,
         }
@@ -337,6 +338,43 @@ fn redact_then_cap(text: &str, secrets: &[String], max_chars: usize) -> String {
     }
 }
 
+/// Whether the relay's member list (NIP-43 kind 13534) holds no person but
+/// the reader: only the reader, the harness owner and the agent itself. Then
+/// everything the agent can read on the relay is readable by the reader too.
+/// Missing or unreadable membership answers false.
+async fn community_is_reader_only(rest: &RestClient, policy: &FallbackPolicy) -> bool {
+    let Some(reader) = policy.final_text_reader() else {
+        return false;
+    };
+    let filter = [serde_json::json!({ "kinds": [13534], "limit": 1 })];
+    let Ok(Ok(list)) = tokio::time::timeout(RELAY_CALL_TIMEOUT, rest.query_raw(&filter)).await
+    else {
+        return false;
+    };
+    let Some(tags) = list
+        .as_array()
+        .and_then(|events| events.first())
+        .and_then(|event| event.get("tags"))
+        .and_then(serde_json::Value::as_array)
+    else {
+        return false;
+    };
+    let members: HashSet<String> = tags
+        .iter()
+        .filter_map(|tag| {
+            let fields = tag.as_array()?;
+            (fields.first()?.as_str() == Some("member"))
+                .then(|| fields.get(1)?.as_str().map(str::to_ascii_lowercase))
+                .flatten()
+        })
+        .collect();
+    let mut allowed = HashSet::from([reader.to_ascii_lowercase(), rest.keys.public_key().to_hex()]);
+    if let Some(owner) = policy.owner.as_deref() {
+        allowed.insert(owner.to_ascii_lowercase());
+    }
+    members.contains(&reader.to_ascii_lowercase()) && members.is_subset(&allowed)
+}
+
 /// Longest final text posted in final-text mode, in characters.
 const FINAL_TEXT_MAX_CHARS: usize = 8000;
 
@@ -473,7 +511,8 @@ pub(crate) async fn deliver_fallback(
     if content != FALLBACK_TEXT
         && (!is_dm
             || policy.final_text_reader() != Some(author.as_str())
-            || !is_owner_one_to_one(rest, policy, channel_id).await)
+            || !is_owner_one_to_one(rest, policy, channel_id).await
+            || !community_is_reader_only(rest, policy).await)
     {
         return FallbackOutcome::NotEligible;
     }
@@ -732,6 +771,20 @@ pub(crate) mod fake_relay {
             self.with(|r| {
                 r.events.push(serde_json::json!({
                     "id": format!("{:0>64}", r.events.len()), "kind": 39002, "pubkey": "00",
+                    "created_at": 1, "tags": tags, "content": ""
+                }))
+            });
+        }
+
+        /// Seed the relay's NIP-43 member list (kind 13534).
+        pub(crate) fn seed_relay_members(&self, members: &[&str]) {
+            let tags: Vec<Value> = members
+                .iter()
+                .map(|p| serde_json::json!(["member", p, "member"]))
+                .collect();
+            self.with(|r| {
+                r.events.push(serde_json::json!({
+                    "id": format!("{:0>64}", r.events.len()), "kind": 13534, "pubkey": "00",
                     "created_at": 1, "tags": tags, "content": ""
                 }))
             });
@@ -1051,6 +1104,10 @@ mod tests {
         let (human_hex, agent_hex) = (w.friend.public_key().to_hex(), w.agent_hex.clone());
         w.relay
             .seed_members(w.channel, &[(&human_hex, "owner"), (&agent_hex, "bot")]);
+        // The relay holds no other person: the reader, Kettle's key, the agent.
+        let kettle = w.owner.public_key().to_hex();
+        w.relay
+            .seed_relay_members(&[&human_hex, &kettle, &agent_hex]);
         let trigger = w.message(&w.friend, "uname?", vec![]);
         let text = "x86_64 with 1 core";
         let posted = deliver_fallback(
@@ -1170,6 +1227,51 @@ mod tests {
         let posted = redact_then_cap(&format!("id {hex}"), &[], 20);
         assert!(!posted.contains("c0ffeec0ffee"), "{posted}");
         assert!(posted.ends_with(REDACTED_NOTE));
+    }
+
+    #[test]
+    fn the_reader_is_the_sole_allowlisted_person_and_never_the_harness_owner() {
+        let owner = Some("aa".repeat(32));
+        let one = FallbackPolicy {
+            owner: owner.clone(),
+            allowlist: HashSet::from(["bb".repeat(32)]),
+            ..FallbackPolicy::default()
+        };
+        assert_eq!(one.final_text_reader(), Some("bb".repeat(32).as_str()));
+        let none = FallbackPolicy {
+            owner: owner.clone(),
+            ..FallbackPolicy::default()
+        };
+        assert_eq!(none.final_text_reader(), None);
+        let two = FallbackPolicy {
+            owner,
+            allowlist: HashSet::from(["bb".repeat(32), "cc".repeat(32)]),
+            ..FallbackPolicy::default()
+        };
+        assert_eq!(two.final_text_reader(), None);
+    }
+
+    #[tokio::test]
+    async fn final_text_needs_a_relay_with_no_other_person() {
+        for extra in [true, false] {
+            let mut w = world().await;
+            w.channel = Uuid::new_v4();
+            let (human, agent) = (w.friend.public_key().to_hex(), w.agent_hex.clone());
+            w.relay
+                .seed_members(w.channel, &[(&human, "owner"), (&agent, "bot")]);
+            if extra {
+                // Another person on the relay: their messages may be in context.
+                let other = Keys::generate().public_key().to_hex();
+                w.relay.seed_relay_members(&[&human, &agent, &other]);
+            } // else: no member list readable at all.
+            let trigger = w.message(&w.friend, "uname?", vec![]);
+            let outcome = deliver_fallback(
+                &w.rest, &w.claims, &w.policy, w.channel, &trigger, true, "x86_64",
+            )
+            .await;
+            assert_eq!(outcome, FallbackOutcome::NotEligible, "extra={extra}");
+            assert!(w.relay.messages().is_empty());
+        }
     }
 
     #[test]

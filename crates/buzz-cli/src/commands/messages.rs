@@ -678,6 +678,15 @@ pub async fn cmd_send_message(
     // bugs for agent and human users alike.
     p.content = read_or_stdin(&p.content)?;
     validate_content_size(&p.content)?;
+    // A blank message is never intended: it is a shell-quoting slip (an
+    // unescaped code fence or `$(...)` that expanded to nothing). Refuse it so
+    // the caller sees the mistake instead of posting an empty reply.
+    if p.content.trim().is_empty() && p.files.is_empty() {
+        return Err(CliError::Usage(
+            "message content is empty (check shell quoting; pass '-' to read the text from stdin)"
+                .into(),
+        ));
+    }
     if let Some(ref r) = p.reply_to {
         validate_hex64(r)?;
     }
@@ -1936,6 +1945,26 @@ mod tests {
             files: vec![],
             mentions: vec![],
             from_thread: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn cmd_send_message_refuses_blank_content_without_posting() {
+        for blank in ["", "  ", "\n\t "] {
+            let (url, _, captured_event) = fake_send_relay("[]".into()).await;
+            let client = BuzzClient::new(
+                url,
+                crate::credentials::Credentials::from_keys(Keys::generate()),
+            )
+            .unwrap();
+            let err = cmd_send_message(&client, send_params(blank))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, CliError::Usage(m) if m.contains("empty")),
+                "{err:?}"
+            );
+            assert!(captured_event.lock().unwrap().is_none());
         }
     }
 

@@ -671,9 +671,18 @@ async fn earlier_fallback_exists(
             "more than {LOOKUP_LIMIT} agent messages since the request"
         ));
     }
+    // A blank message is not a reply (a shell-quoting slip in an older CLI
+    // posted empty content, Kettle #465); the final text must still go out.
     Ok(events
         .iter()
-        .any(|ev| any_reply || is_fallback_for(ev, trigger_id)))
+        .any(|ev| (any_reply && !is_blank(ev)) || is_fallback_for(ev, trigger_id)))
+}
+
+fn is_blank(event: &serde_json::Value) -> bool {
+    event
+        .get("content")
+        .and_then(serde_json::Value::as_str)
+        .is_none_or(|c| c.trim().is_empty())
 }
 
 async fn event_exists(rest: &RestClient, id: &EventId) -> Result<bool, String> {
@@ -1297,14 +1306,21 @@ mod tests {
         let kettle = w.owner.public_key().to_hex();
         w.relay.seed_relay_members(&[&human, &kettle, &agent]);
         let mention = w.mention(&w.friend, "@agent you up?");
+        // A blank message the agent posted itself (Kettle #465) is not a reply.
+        let blank = json!({
+            "id": "bb".repeat(32), "kind": 9, "pubkey": agent,
+            "created_at": mention.event.created_at.as_secs(), "content": " \n",
+            "tags": [["h", w.channel.to_string()], ["e", mention.event.id.to_hex()]]
+        });
+        w.relay.with(|r| r.events.push(blank));
         let posted = deliver_fallback(
             &w.rest, &w.claims, &w.policy, w.channel, &mention, false, "I'm up",
         )
         .await;
         assert!(matches!(posted, FallbackOutcome::Posted(_)), "{posted:?}");
-        assert_eq!(w.relay.messages()[0]["content"], "I'm up");
+        assert_eq!(w.relay.messages()[1]["content"], "I'm up");
         assert_eq!(
-            tag_values(&w.relay.messages()[0], "e"),
+            tag_values(&w.relay.messages()[1], "e"),
             [mention.event.id.to_hex().as_str()]
         );
     }

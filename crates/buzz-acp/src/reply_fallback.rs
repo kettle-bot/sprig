@@ -539,7 +539,8 @@ pub(crate) async fn deliver_fallback(
     // A fallback posted before claims existed, or by a lost claim directory.
     // Final-text mode can follow a turn that used tools, so any message the
     // agent posted since the request counts as its reply.
-    let any_reply = content != FALLBACK_TEXT;
+    // In mesh mode the fixed sentence too: the final text may equal it.
+    let any_reply = content != FALLBACK_TEXT || policy.final_text_open;
     match earlier_fallback_exists(
         rest,
         channel_id,
@@ -1410,6 +1411,22 @@ mod tests {
         let before = w.relay.messages().len();
         assert_eq!(
             deliver_fallback(&w.rest, &w.claims, &w.policy, w.channel, &second, false, text).await,
+            FallbackOutcome::AlreadyPosted
+        );
+        assert_eq!(w.relay.messages().len(), before);
+        // Final text that equals the fixed sentence, after the model's own
+        // reply: still nothing (Adversarial, 44d62fa).
+        assert_eq!(
+            deliver_fallback(
+                &w.rest,
+                &w.claims,
+                &w.policy,
+                w.channel,
+                &second,
+                false,
+                FALLBACK_TEXT,
+            )
+            .await,
             FallbackOutcome::AlreadyPosted
         );
         assert_eq!(w.relay.messages().len(), before);

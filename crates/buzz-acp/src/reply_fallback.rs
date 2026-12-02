@@ -229,11 +229,12 @@ pub(crate) fn turn_is_silent(stop_reason: &crate::acp::StopReason, tool_calls: u
 pub(crate) fn final_text_allowed(
     policy: &FallbackPolicy,
     owed: &[BatchEvent],
-    is_dm: bool,
+    _is_dm: bool,
 ) -> bool {
-    is_dm
-        && owed.len() == 1
-        && policy.final_text_reader() == Some(owed[0].event.pubkey.to_hex().as_str())
+    // Owner decision (Kettle #465): the mesh option is not private, so a
+    // channel mention by the reader is eligible too; delivery still requires
+    // that no other person is on the relay (community_is_reader_only).
+    owed.len() == 1 && policy.final_text_reader() == Some(owed[0].event.pubkey.to_hex().as_str())
 }
 
 /// Whether the channel's roster is exactly the owner and the agent.
@@ -509,9 +510,8 @@ pub(crate) async fn deliver_fallback(
         return FallbackOutcome::NotEligible;
     }
     if content != FALLBACK_TEXT
-        && (!is_dm
-            || policy.final_text_reader() != Some(author.as_str())
-            || !is_owner_one_to_one(rest, policy, channel_id).await
+        && (policy.final_text_reader() != Some(author.as_str())
+            || (is_dm && !is_owner_one_to_one(rest, policy, channel_id).await)
             || !community_is_reader_only(rest, policy).await)
     {
         return FallbackOutcome::NotEligible;
@@ -1172,7 +1172,9 @@ mod tests {
             std::slice::from_ref(&owner_dm),
             true
         ));
-        assert!(!final_text_allowed(
+        // A channel mention by the reader is eligible too (owner decision, #465);
+        // delivery still requires a relay with no other person.
+        assert!(final_text_allowed(
             &on,
             std::slice::from_ref(&owner_dm),
             false
@@ -1272,6 +1274,39 @@ mod tests {
             assert_eq!(outcome, FallbackOutcome::NotEligible, "extra={extra}");
             assert!(w.relay.messages().is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn the_readers_channel_mention_gets_the_final_text_on_a_reader_only_relay() {
+        let w = world().await;
+        let (human, agent) = (w.friend.public_key().to_hex(), w.agent_hex.clone());
+        let kettle = w.owner.public_key().to_hex();
+        let mention = w.mention(&w.friend, "@agent you up?");
+        // Another person on the relay: no final text.
+        let other = Keys::generate().public_key().to_hex();
+        w.relay
+            .seed_relay_members(&[&human, &kettle, &agent, &other]);
+        assert_eq!(
+            deliver_fallback(&w.rest, &w.claims, &w.policy, w.channel, &mention, false, "I'm up")
+                .await,
+            FallbackOutcome::NotEligible
+        );
+        // Only the reader (plus Kettle's key and the agent): posted in the thread.
+        let w = world().await;
+        let (human, agent) = (w.friend.public_key().to_hex(), w.agent_hex.clone());
+        let kettle = w.owner.public_key().to_hex();
+        w.relay.seed_relay_members(&[&human, &kettle, &agent]);
+        let mention = w.mention(&w.friend, "@agent you up?");
+        let posted = deliver_fallback(
+            &w.rest, &w.claims, &w.policy, w.channel, &mention, false, "I'm up",
+        )
+        .await;
+        assert!(matches!(posted, FallbackOutcome::Posted(_)), "{posted:?}");
+        assert_eq!(w.relay.messages()[0]["content"], "I'm up");
+        assert_eq!(
+            tag_values(&w.relay.messages()[0], "e"),
+            [mention.event.id.to_hex().as_str()]
+        );
     }
 
     #[test]

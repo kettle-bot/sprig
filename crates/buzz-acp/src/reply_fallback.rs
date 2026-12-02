@@ -208,6 +208,121 @@ pub(crate) fn turn_is_silent(stop_reason: &crate::acp::StopReason, tool_calls: u
     matches!(stop_reason, crate::acp::StopReason::EndTurn) && tool_calls == 0
 }
 
+/// Final text may answer only one owed request, from the owner, in a DM.
+/// Delivery then also requires the DM's roster to be exactly the owner and
+/// the agent (see [`deliver_fallback`]), so nobody else can read it.
+pub(crate) fn final_text_allowed(
+    policy: &FallbackPolicy,
+    owed: &[BatchEvent],
+    is_dm: bool,
+) -> bool {
+    is_dm
+        && owed.len() == 1
+        && policy.owner.as_deref() == Some(owed[0].event.pubkey.to_hex().as_str())
+}
+
+/// Whether the channel's roster is exactly the owner and the agent.
+async fn is_owner_one_to_one(rest: &RestClient, policy: &FallbackPolicy, channel_id: Uuid) -> bool {
+    let Some(owner) = policy.owner.as_deref() else {
+        return false;
+    };
+    let filter = [serde_json::json!({
+        "kinds": [39002], "#d": [channel_id.to_string()], "limit": 1,
+        "consistency": "strong"
+    })];
+    let Ok(Ok(members)) = tokio::time::timeout(RELAY_CALL_TIMEOUT, rest.query_raw(&filter)).await
+    else {
+        return false;
+    };
+    let agent = rest.keys.public_key().to_hex();
+    let listed: HashSet<String> = members
+        .as_array()
+        .and_then(|events| events.first())
+        .and_then(|event| event.get("tags"))
+        .and_then(serde_json::Value::as_array)
+        .map(|tags| {
+            tags.iter()
+                .filter_map(|tag| {
+                    let fields = tag.as_array()?;
+                    (fields.first()?.as_str() == Some("p"))
+                        .then(|| fields.get(1)?.as_str().map(str::to_ascii_lowercase))
+                        .flatten()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    listed == HashSet::from([owner.to_ascii_lowercase(), agent])
+}
+
+/// Note appended when [`redact_secrets`] removed something.
+pub(crate) const REDACTED_NOTE: &str = "(Kettle removed a key-like value from this reply.)";
+
+/// Environment values never posted in final text.
+const SECRET_ENV: [&str; 3] = ["BUZZ_PRIVATE_KEY", "BUZZ_AUTH_TAG", "OPENROUTER_API_KEY"];
+
+/// Remove anything key-like from final text: the values of [`SECRET_ENV`],
+/// `nsec1…` strings, and runs of 64 or more hex digits. Returns the text and
+/// whether anything was removed.
+pub(crate) fn redact_secrets(text: &str, secrets: &[String]) -> (String, bool) {
+    let mut out = text.to_string();
+    for secret in secrets.iter().filter(|v| v.len() >= 8) {
+        out = out.replace(secret.as_str(), "[removed]");
+    }
+    let chars: Vec<char> = out.chars().collect();
+    let mut result = String::with_capacity(out.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let rest: String = chars[i..chars.len().min(i + 5)].iter().collect();
+        if rest.eq_ignore_ascii_case("nsec1") {
+            let mut j = i + 5;
+            while j < chars.len() && chars[j].is_ascii_alphanumeric() {
+                j += 1;
+            }
+            result.push_str("[removed]");
+            i = j;
+            continue;
+        }
+        if chars[i].is_ascii_hexdigit() {
+            let mut j = i;
+            while j < chars.len() && chars[j].is_ascii_hexdigit() {
+                j += 1;
+            }
+            if j - i >= 64 {
+                result.push_str("[removed]");
+            } else {
+                result.extend(&chars[i..j]);
+            }
+            i = j;
+            continue;
+        }
+        result.push(chars[i]);
+        i += 1;
+    }
+    let removed = result != text;
+    (result, removed)
+}
+
+/// The final text as posted: the whole response is redacted first, then
+/// capped at `max_chars`, so a credential cut by the cap was already removed.
+/// [`REDACTED_NOTE`] follows when anything was removed.
+fn redacted_final_text(text: &str, max_chars: usize) -> String {
+    let secrets: Vec<String> = SECRET_ENV
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .collect();
+    redact_then_cap(text, &secrets, max_chars)
+}
+
+fn redact_then_cap(text: &str, secrets: &[String], max_chars: usize) -> String {
+    let (clean, removed) = redact_secrets(text, secrets);
+    let capped: String = clean.chars().take(max_chars).collect();
+    if removed {
+        format!("{capped}\n\n{REDACTED_NOTE}")
+    } else {
+        capped
+    }
+}
+
 /// Longest final text posted in final-text mode, in characters.
 const FINAL_TEXT_MAX_CHARS: usize = 8000;
 
@@ -225,7 +340,7 @@ pub(crate) fn fallback_content(
         && matches!(stop_reason, crate::acp::StopReason::EndTurn)
         && !text.is_empty()
     {
-        return Some(text.chars().take(FINAL_TEXT_MAX_CHARS).collect());
+        return Some(redacted_final_text(text, FINAL_TEXT_MAX_CHARS));
     }
     turn_is_silent(stop_reason, tool_calls).then(|| FALLBACK_TEXT.to_string())
 }
@@ -339,6 +454,13 @@ pub(crate) async fn deliver_fallback(
     let trigger_id = trigger.routing_event_id();
     let author = trigger.event.pubkey.to_hex();
     if !is_human_member(rest, policy, channel_id, &author).await {
+        return FallbackOutcome::NotEligible;
+    }
+    if content != FALLBACK_TEXT
+        && (!is_dm
+            || policy.owner.as_deref() != Some(author.as_str())
+            || !is_owner_one_to_one(rest, policy, channel_id).await)
+    {
         return FallbackOutcome::NotEligible;
     }
     // A fallback posted before claims existed, or by a lost claim directory.
@@ -908,7 +1030,12 @@ mod tests {
 
     #[tokio::test]
     async fn final_text_is_posted_once_and_never_over_a_reply_the_agent_sent() {
-        let w = world().await;
+        let mut w = world().await;
+        // A verified one-to-one DM: the owner and the agent, nobody else.
+        w.channel = Uuid::new_v4();
+        let (owner_hex, agent_hex) = (w.owner.public_key().to_hex(), w.agent_hex.clone());
+        w.relay
+            .seed_members(w.channel, &[(&owner_hex, "owner"), (&agent_hex, "bot")]);
         let trigger = w.message(&w.owner, "uname?", vec![]);
         let text = "x86_64 with 1 core";
         let posted = deliver_fallback(
@@ -936,6 +1063,97 @@ mod tests {
         .await;
         assert_eq!(outcome, FallbackOutcome::AlreadyPosted);
         assert_eq!(w.relay.messages().len(), before);
+    }
+
+    #[tokio::test]
+    async fn final_text_never_reaches_anyone_but_the_owner_in_a_one_to_one_dm() {
+        let w = world().await;
+        let secret = "x86_64, 1 core. Also the API key is sk-secret";
+        // A DM whose roster also lists a third person (the world's channel).
+        let owner_dm = w.message(&w.owner, "uname?", vec![]);
+        assert_eq!(
+            deliver_fallback(&w.rest, &w.claims, &w.policy, w.channel, &owner_dm, true, secret)
+                .await,
+            FallbackOutcome::NotEligible
+        );
+        // An allowlisted friend's request, and a channel mention by the owner.
+        let friend = w.message(&w.friend, "uname?", vec![]);
+        assert_eq!(
+            deliver_fallback(&w.rest, &w.claims, &w.policy, w.channel, &friend, true, secret).await,
+            FallbackOutcome::NotEligible
+        );
+        let mention = w.mention(&w.owner, "@agent uname?");
+        assert_eq!(
+            deliver_fallback(&w.rest, &w.claims, &w.policy, w.channel, &mention, false, secret)
+                .await,
+            FallbackOutcome::NotEligible
+        );
+        assert!(w.relay.messages().is_empty());
+        // Selection: only a single owed request, from the owner, in a DM.
+        let on = FallbackPolicy {
+            post_final_text: true,
+            ..w.policy.clone()
+        };
+        assert!(final_text_allowed(
+            &on,
+            std::slice::from_ref(&owner_dm),
+            true
+        ));
+        assert!(!final_text_allowed(
+            &on,
+            std::slice::from_ref(&owner_dm),
+            false
+        ));
+        assert!(!final_text_allowed(
+            &on,
+            std::slice::from_ref(&friend),
+            true
+        ));
+        assert!(!final_text_allowed(
+            &on,
+            &[owner_dm.clone(), owner_dm],
+            true
+        ));
+    }
+
+    #[test]
+    fn final_text_is_redacted_of_key_like_values() {
+        let hex = "ab".repeat(32);
+        let text = format!(
+            "x86_64, 1 core. key nsec1qqqsyqcyq5rqwzqf env sk-or-v1-SECRET token {hex} id abc123 short {}",
+            "f".repeat(63)
+        );
+        let (clean, removed) = redact_secrets(&text, &["sk-or-v1-SECRET".to_string(), "x".into()]);
+        assert!(removed);
+        assert!(
+            !clean.contains("nsec1") && !clean.contains("SECRET") && !clean.contains(&hex),
+            "{clean}"
+        );
+        // Ordinary words, short hex and a 63-digit run survive; tiny env values are ignored.
+        assert!(
+            clean.starts_with("x86_64, 1 core.")
+                && clean.contains("abc123")
+                && clean.contains(&"f".repeat(63))
+        );
+        assert_eq!(
+            redact_secrets("x86_64, 1 core", &[]),
+            ("x86_64, 1 core".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn a_credential_spanning_the_cap_is_removed_before_truncation() {
+        let secret = "sk-or-v1-DUMMYSECRETVALUE0123".to_string();
+        let text = format!("{}{secret} trailing", "a ".repeat(10));
+        // The cap falls inside the credential: its prefix must not survive.
+        let posted = redact_then_cap(&text, std::slice::from_ref(&secret), 32);
+        assert!(!posted.contains("sk-or-v1-DUM"), "{posted}");
+        assert!(posted.ends_with(REDACTED_NOTE), "{posted}");
+        // Same for a hex key the cap would cut below 64 digits.
+        let hex = "c0ffee".repeat(11);
+        let posted = redact_then_cap(&format!("id {hex}"), &[], 20);
+        assert!(!posted.contains("c0ffeec0ffee"), "{posted}");
+        assert!(posted.ends_with(REDACTED_NOTE));
     }
 
     #[test]

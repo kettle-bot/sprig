@@ -5585,6 +5585,16 @@ fn spawn_reply_fallbacks(
     if owed.is_empty() {
         return None;
     }
+    // Final text is audience-bound: one owner request in a DM, else #466.
+    let content = if content == crate::reply_fallback::FALLBACK_TEXT
+        || crate::reply_fallback::final_text_allowed(&policy, &owed, is_dm)
+    {
+        content
+    } else if crate::reply_fallback::turn_is_silent(stop_reason, tool_calls) {
+        crate::reply_fallback::FALLBACK_TEXT.to_string()
+    } else {
+        return None;
+    };
     let rest = ctx.rest_client.clone();
     let channel_id = batch.channel_id;
     Some(tokio::spawn(async move {

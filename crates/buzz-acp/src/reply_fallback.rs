@@ -88,6 +88,13 @@ pub(crate) struct FallbackPolicy {
     pub(crate) allowlist: HashSet<String>,
     /// Configured teammate agents, never eligible.
     pub(crate) team: HashSet<String>,
+    /// `BUZZ_ACP_POST_FINAL_TEXT=1` (Kettle #465, off by default): for an
+    /// agent whose model reliably answers in plain text instead of calling a
+    /// publish tool, post the turn's final assistant text instead of
+    /// [`FALLBACK_TEXT`], also after turns that used tools, unless the agent
+    /// already posted in the channel since the request. Operators set it only
+    /// on agents running the experimental mesh model.
+    pub(crate) post_final_text: bool,
 }
 
 impl FallbackPolicy {
@@ -111,6 +118,7 @@ impl FallbackPolicy {
                 HashSet::new()
             },
             team: team.clone(),
+            post_final_text: std::env::var("BUZZ_ACP_POST_FINAL_TEXT").as_deref() == Ok("1"),
         })
     }
 
@@ -200,6 +208,28 @@ pub(crate) fn turn_is_silent(stop_reason: &crate::acp::StopReason, tool_calls: u
     matches!(stop_reason, crate::acp::StopReason::EndTurn) && tool_calls == 0
 }
 
+/// Longest final text posted in final-text mode, in characters.
+const FINAL_TEXT_MAX_CHARS: usize = 8000;
+
+/// What a turn that ended this way owes, if anything: the fixed sentence after
+/// a silent turn, or, in final-text mode, the turn's final assistant text after
+/// any natural `end_turn` that produced some.
+pub(crate) fn fallback_content(
+    policy: &FallbackPolicy,
+    stop_reason: &crate::acp::StopReason,
+    tool_calls: u32,
+    final_text: &str,
+) -> Option<String> {
+    let text = final_text.trim();
+    if policy.post_final_text
+        && matches!(stop_reason, crate::acp::StopReason::EndTurn)
+        && !text.is_empty()
+    {
+        return Some(text.chars().take(FINAL_TEXT_MAX_CHARS).collect());
+    }
+    turn_is_silent(stop_reason, tool_calls).then(|| FALLBACK_TEXT.to_string())
+}
+
 /// Requests in `batch` that a silent turn may owe a fallback, one per event.
 ///
 /// A message (kinds 9 and 40002) by a person the policy names, in a DM, or
@@ -254,6 +284,7 @@ pub(crate) fn build_fallback_event(
     channel_id: Uuid,
     trigger: &BatchEvent,
     is_dm: bool,
+    content: &str,
 ) -> Result<Event, String> {
     let thread_tags = trigger.routing_thread_tags();
     let root = match (thread_tags.root_event_id, is_dm) {
@@ -277,7 +308,7 @@ pub(crate) fn build_fallback_event(
         .map_err(|e| format!("fallback tag: {e}"))?;
     buzz_sdk::build_message(
         channel_id,
-        FALLBACK_TEXT,
+        content,
         thread_ref.as_ref(),
         &[author.as_str()],
         false,
@@ -303,6 +334,7 @@ pub(crate) async fn deliver_fallback(
     channel_id: Uuid,
     trigger: &BatchEvent,
     is_dm: bool,
+    content: &str,
 ) -> FallbackOutcome {
     let trigger_id = trigger.routing_event_id();
     let author = trigger.event.pubkey.to_hex();
@@ -310,7 +342,18 @@ pub(crate) async fn deliver_fallback(
         return FallbackOutcome::NotEligible;
     }
     // A fallback posted before claims existed, or by a lost claim directory.
-    match earlier_fallback_exists(rest, channel_id, &trigger_id, trigger.event.created_at).await {
+    // Final-text mode can follow a turn that used tools, so any message the
+    // agent posted since the request counts as its reply.
+    let any_reply = content != FALLBACK_TEXT;
+    match earlier_fallback_exists(
+        rest,
+        channel_id,
+        &trigger_id,
+        trigger.event.created_at,
+        any_reply,
+    )
+    .await
+    {
         Ok(true) => return FallbackOutcome::AlreadyPosted,
         Ok(false) => {}
         Err(e) => return FallbackOutcome::Failed(format!("lookup: {e}")),
@@ -320,7 +363,7 @@ pub(crate) async fn deliver_fallback(
         Ok(false) => return FallbackOutcome::Claimed,
         Err(e) => return FallbackOutcome::Failed(format!("claim: {e}")),
     }
-    let event = match build_fallback_event(&rest.keys, channel_id, trigger, is_dm) {
+    let event = match build_fallback_event(&rest.keys, channel_id, trigger, is_dm, content) {
         Ok(event) => event,
         Err(e) => return FallbackOutcome::Failed(e),
     };
@@ -398,10 +441,12 @@ pub(crate) async fn deliver_fallbacks(
     channel_id: Uuid,
     triggers: Vec<BatchEvent>,
     is_dm: bool,
+    content: String,
 ) -> Vec<FallbackOutcome> {
     let mut outcomes = Vec::with_capacity(triggers.len());
     for trigger in &triggers {
-        let outcome = deliver_fallback(rest, claims, policy, channel_id, trigger, is_dm).await;
+        let outcome =
+            deliver_fallback(rest, claims, policy, channel_id, trigger, is_dm, &content).await;
         let trigger_id = trigger.routing_event_id();
         match &outcome {
             FallbackOutcome::Posted(id) => tracing::warn!(
@@ -434,6 +479,7 @@ async fn earlier_fallback_exists(
     channel_id: Uuid,
     trigger_id: &str,
     since: Timestamp,
+    any_reply: bool,
 ) -> Result<bool, String> {
     let filter = Filter::new()
         .kinds(MESSAGE_KINDS.map(Kind::from))
@@ -450,7 +496,9 @@ async fn earlier_fallback_exists(
             "more than {LOOKUP_LIMIT} agent messages since the request"
         ));
     }
-    Ok(events.iter().any(|ev| is_fallback_for(ev, trigger_id)))
+    Ok(events
+        .iter()
+        .any(|ev| any_reply || is_fallback_for(ev, trigger_id)))
 }
 
 async fn event_exists(rest: &RestClient, id: &EventId) -> Result<bool, String> {
@@ -776,6 +824,7 @@ mod tests {
                 self.channel,
                 trigger,
                 is_dm,
+                FALLBACK_TEXT,
             )
             .await
         }
@@ -812,6 +861,81 @@ mod tests {
         ] {
             assert!(!turn_is_silent(&stop, 0), "{stop:?}");
         }
+    }
+
+    #[test]
+    fn final_text_mode_answers_with_the_text_only_after_a_natural_end_turn() {
+        let off = FallbackPolicy::default();
+        let on = FallbackPolicy {
+            post_final_text: true,
+            ..FallbackPolicy::default()
+        };
+        let end = StopReason::EndTurn;
+        // Off (the default): unchanged #466 behaviour, text never posted.
+        assert_eq!(
+            fallback_content(&off, &end, 0, "hi").as_deref(),
+            Some(FALLBACK_TEXT)
+        );
+        assert_eq!(fallback_content(&off, &end, 2, "hi"), None);
+        // On: the final text, after tool calls too; trimmed and capped.
+        assert_eq!(
+            fallback_content(&on, &end, 2, "  x86_64, 1 core \n").as_deref(),
+            Some("x86_64, 1 core")
+        );
+        let long = "é".repeat(FINAL_TEXT_MAX_CHARS + 5);
+        assert_eq!(
+            fallback_content(&on, &end, 0, &long)
+                .unwrap()
+                .chars()
+                .count(),
+            FINAL_TEXT_MAX_CHARS
+        );
+        // On, no text: falls back to #466 rules.
+        assert_eq!(
+            fallback_content(&on, &end, 0, "  ").as_deref(),
+            Some(FALLBACK_TEXT)
+        );
+        assert_eq!(fallback_content(&on, &end, 3, ""), None);
+        // Never for a cancelled, refused or truncated turn.
+        for stop in [
+            StopReason::Cancelled,
+            StopReason::MaxTokens,
+            StopReason::Refusal,
+        ] {
+            assert_eq!(fallback_content(&on, &stop, 1, "partial"), None, "{stop:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn final_text_is_posted_once_and_never_over_a_reply_the_agent_sent() {
+        let w = world().await;
+        let trigger = w.message(&w.owner, "uname?", vec![]);
+        let text = "x86_64 with 1 core";
+        let posted = deliver_fallback(
+            &w.rest, &w.claims, &w.policy, w.channel, &trigger, true, text,
+        )
+        .await;
+        assert!(matches!(posted, FallbackOutcome::Posted(_)), "{posted:?}");
+        assert_eq!(w.relay.messages()[0]["content"], text);
+        assert_eq!(
+            tag_values(&w.relay.messages()[0], FALLBACK_TAG),
+            [trigger.event.id.to_hex().as_str()]
+        );
+
+        // The agent answered a second request itself: nothing more is posted.
+        let second = w.message(&w.owner, "again?", vec![]);
+        let reply = buzz_sdk::build_message(w.channel, "answered", None, &[], false, &[], &[])
+            .unwrap()
+            .sign_with_keys(&w.rest.keys)
+            .unwrap();
+        w.rest.submit_event(&reply).await.unwrap();
+        let before = w.relay.messages().len();
+        let outcome = deliver_fallback(
+            &w.rest, &w.claims, &w.policy, w.channel, &second, true, text,
+        )
+        .await;
+        assert_eq!(outcome, FallbackOutcome::AlreadyPosted);
+        assert_eq!(w.relay.messages().len(), before);
     }
 
     #[test]
@@ -954,8 +1078,16 @@ mod tests {
         });
         for who in [&sibling, &bot_role] {
             let trigger = w.mention(who, "@agent");
-            let outcome =
-                deliver_fallback(&w.rest, &w.claims, &policy, w.channel, &trigger, false).await;
+            let outcome = deliver_fallback(
+                &w.rest,
+                &w.claims,
+                &policy,
+                w.channel,
+                &trigger,
+                false,
+                FALLBACK_TEXT,
+            )
+            .await;
             assert_eq!(outcome, FallbackOutcome::NotEligible);
         }
         assert!(w.relay.messages().is_empty());
@@ -1040,7 +1172,15 @@ mod tests {
                 .unwrap_or_else(|_| FallbackOutcome::Failed("second publish attempted".into()));
             let after_restart = tokio::time::timeout(
                 bound,
-                deliver_fallback(&w.rest, &restarted, &w.policy, w.channel, &trigger, false),
+                deliver_fallback(
+                    &w.rest,
+                    &restarted,
+                    &w.policy,
+                    w.channel,
+                    &trigger,
+                    false,
+                    FALLBACK_TEXT,
+                ),
             )
             .await
             .unwrap_or_else(|_| FallbackOutcome::Failed("second publish attempted".into()));

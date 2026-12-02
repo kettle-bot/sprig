@@ -3422,6 +3422,7 @@ pub async fn run_prompt_task(
                             &ctx,
                             &StopReason::EndTurn,
                             agent.acp.turn_tool_calls(),
+                            agent.acp.turn_final_text(),
                             batch.as_ref(),
                             prompt_is_dm,
                         );
@@ -3503,6 +3504,7 @@ pub async fn run_prompt_task(
                 &ctx,
                 &stop_reason,
                 agent.acp.turn_tool_calls(),
+                agent.acp.turn_final_text(),
                 batch.as_ref(),
                 prompt_is_dm,
             );
@@ -5569,13 +5571,13 @@ fn spawn_reply_fallbacks(
     ctx: &PromptContext,
     stop_reason: &StopReason,
     tool_calls: u32,
+    final_text: &str,
     batch: Option<&FlushBatch>,
     is_dm: bool,
 ) -> Option<tokio::task::JoinHandle<Vec<crate::reply_fallback::FallbackOutcome>>> {
-    if !crate::reply_fallback::turn_is_silent(stop_reason, tool_calls) {
-        return None;
-    }
     let policy = ctx.reply_fallback_policy.clone()?;
+    let content =
+        crate::reply_fallback::fallback_content(&policy, stop_reason, tool_calls, final_text)?;
     let claims = ctx.reply_fallback_claims.clone()?;
     let batch = batch?;
     let agent_pubkey = ctx.rest_client.keys.public_key().to_hex();
@@ -5586,8 +5588,10 @@ fn spawn_reply_fallbacks(
     let rest = ctx.rest_client.clone();
     let channel_id = batch.channel_id;
     Some(tokio::spawn(async move {
-        crate::reply_fallback::deliver_fallbacks(&rest, &claims, &policy, channel_id, owed, is_dm)
-            .await
+        crate::reply_fallback::deliver_fallbacks(
+            &rest, &claims, &policy, channel_id, owed, is_dm, content,
+        )
+        .await
     }))
 }
 

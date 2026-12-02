@@ -219,6 +219,10 @@ pub struct AcpClient {
     /// Reset when a prompt starts; read with
     /// [`turn_tool_calls`](Self::turn_tool_calls).
     turn_tool_calls: u32,
+    /// The latest assistant message of the current `session/prompt`, cleared
+    /// when a tool call starts. buzz-agent is non-streaming, so each chunk is a
+    /// whole response. Read with [`turn_final_text`](Self::turn_final_text).
+    turn_final_text: String,
     /// Usage tracker for goose/buzz-agent's cumulative notification format.
     goose_usage: UsageTracker,
     /// Per-turn prompt-response usage and Claude's optional cumulative cost.
@@ -635,6 +639,7 @@ impl AcpClient {
             steering_supported: false,
             steer_rx: None,
             turn_tool_calls: 0,
+            turn_final_text: String::new(),
             goose_usage: UsageTracker::default(),
             standard_usage: StandardUsageTracker::default(),
             standard_adapter,
@@ -882,6 +887,7 @@ impl AcpClient {
         self.goose_usage.begin_turn(session_id);
         self.standard_usage.begin_turn(session_id);
         self.turn_tool_calls = 0;
+        self.turn_final_text.clear();
 
         self.last_prompt_id = Some(self.next_id);
         let id = self.next_id;
@@ -979,6 +985,12 @@ impl AcpClient {
     /// turn published nothing itself.
     pub fn turn_tool_calls(&self) -> u32 {
         self.turn_tool_calls
+    }
+
+    /// The last assistant message of the most recent `session/prompt` that
+    /// came after its last tool call; empty when there is none.
+    pub fn turn_final_text(&self) -> &str {
+        &self.turn_final_text
     }
 
     /// Consume per-turn usage for NIP-AM publishing. Goose/buzz-agent is an
@@ -1854,6 +1866,8 @@ impl AcpClient {
             "agent_message_chunk" => {
                 if let Some(text) = update["content"]["text"].as_str() {
                     tracing::info!(target: "acp::stream", "{text}");
+                    self.turn_final_text.clear();
+                    self.turn_final_text.push_str(text);
                 }
                 false
             }
@@ -1868,6 +1882,7 @@ impl AcpClient {
                     .unwrap_or("unknown");
                 tracing::info!(target: "acp::tool", "tool_call: {title} ({kind})");
                 self.turn_tool_calls = self.turn_tool_calls.saturating_add(1);
+                self.turn_final_text.clear();
                 true
             }
             "tool_call_update" => {

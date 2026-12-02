@@ -18,6 +18,7 @@ mod prompt_project;
 mod queue;
 mod recovery_wake;
 mod relay;
+mod reply_fallback;
 mod run_task;
 mod runtime;
 use runtime::{AgentRuntime, PoolStartup, SessionMode};
@@ -982,6 +983,7 @@ impl NormalListenerIngress {
         let reaction_target_id = queue::reaction_target_id(&buzz_event.event);
         let received_at = std::time::Instant::now();
         let steer_event = queue::BatchEvent {
+            fallback_exempt: false,
             event: buzz_event.event.clone(),
             prompt_tag: prompt_tag.clone(),
             received_at,
@@ -989,6 +991,7 @@ impl NormalListenerIngress {
         };
         let channel_id = buzz_event.channel_id;
         let accepted = queue.push(QueuedEvent {
+            fallback_exempt: false,
             channel_id,
             scope: session_scope.clone(),
             event: buzz_event.event,
@@ -1232,7 +1235,7 @@ fn eligible_reset_principal(
         && raw_author == effective_author
 }
 
-fn human_member_and_profile(
+pub(crate) fn human_member_and_profile(
     author: &str,
     owner: Option<&str>,
     members: &serde_json::Value,
@@ -5531,6 +5534,7 @@ mod try_native_steer_fallback_log_tests {
         // attempt (see `try_native_steer`'s doc comment).
         assert!(
             queue.push(QueuedEvent {
+                fallback_exempt: false,
                 channel_id: Uuid::nil(),
                 scope: busy_scope.clone(),
                 event: event.clone(),
@@ -5549,6 +5553,7 @@ mod try_native_steer_fallback_log_tests {
                 &mut queue,
                 busy_scope.clone(),
                 queue::BatchEvent {
+                    fallback_exempt: false,
                     event,
                     prompt_tag: "mention".into(),
                     received_at: std::time::Instant::now(),
@@ -7658,6 +7663,7 @@ mod owner_control_command_tests {
 
         let oldest = std::time::Instant::now() - Duration::from_secs(1);
         queue.push(queue::QueuedEvent {
+            fallback_exempt: false,
             edit: None,
             channel_id,
             scope: held_scope.clone(),
@@ -7667,6 +7673,7 @@ mod owner_control_command_tests {
         });
         for i in 0..500 {
             queue.push(queue::QueuedEvent {
+                fallback_exempt: false,
                 edit: None,
                 channel_id,
                 scope: surviving_scope.clone(),
@@ -10761,6 +10768,7 @@ mod edit_native_steer_tests {
         let original = message(Some(&root));
         let edit = edit_event(&original.id.to_hex(), &[]);
         let be = queue::BatchEvent {
+            fallback_exempt: false,
             event: edit.clone(),
             prompt_tag: "@mention".into(),
             received_at: std::time::Instant::now(),
@@ -12032,6 +12040,7 @@ mod error_outcome_emission_tests {
             .sign_with_keys(&Keys::generate())
             .unwrap();
         queue.push(queue::QueuedEvent {
+            fallback_exempt: false,
             edit: None,
             channel_id,
             scope: scope.clone(),
@@ -12231,6 +12240,7 @@ mod error_outcome_emission_tests {
                 channel_id: __cid,
                 scope: scope::SessionScope::Conversation { channel_id: __cid },
                 events: vec![BatchEvent {
+                    fallback_exempt: false,
                     edit: None,
                     event,
                     prompt_tag: "test".into(),
@@ -12342,6 +12352,7 @@ mod error_outcome_emission_tests {
                 channel_id,
                 scope: scope::SessionScope::Conversation { channel_id },
                 events: vec![BatchEvent {
+                    fallback_exempt: false,
                     edit: None,
                     event,
                     prompt_tag: "test".into(),
@@ -12465,6 +12476,7 @@ mod error_outcome_emission_tests {
             channel_id,
             scope: scope::SessionScope::Conversation { channel_id },
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event: EventBuilder::new(Kind::Custom(9), "test")
                     .sign_with_keys(&Keys::generate())
@@ -12563,6 +12575,7 @@ mod error_outcome_emission_tests {
             channel_id,
             scope: scope::SessionScope::Conversation { channel_id },
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event: EventBuilder::new(Kind::Custom(9), "final-attempt")
                     .sign_with_keys(&Keys::generate())
@@ -12646,6 +12659,7 @@ mod error_outcome_emission_tests {
             channel_id,
             scope: scope::SessionScope::Conversation { channel_id },
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event: original_event.clone(),
                 prompt_tag: "test".into(),
@@ -12677,6 +12691,7 @@ mod error_outcome_emission_tests {
         // out on drain — so it is already queued by the time
         // handle_prompt_result runs.
         queue.push(QueuedEvent {
+            fallback_exempt: false,
             edit: None,
             channel_id,
             scope: scope::SessionScope::Conversation { channel_id },
@@ -12921,6 +12936,7 @@ mod error_outcome_emission_tests {
             channel_id,
             scope: session_scope.clone(),
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event,
                 prompt_tag: "test".into(),
@@ -13077,6 +13093,7 @@ mod error_outcome_emission_tests {
             channel_id,
             scope: scope::SessionScope::Conversation { channel_id },
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event,
                 prompt_tag: "test".into(),
@@ -13184,6 +13201,7 @@ mod error_outcome_emission_tests {
             channel_id,
             scope: scope::SessionScope::Conversation { channel_id },
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit,
                 event,
                 prompt_tag: "test".into(),
@@ -13464,6 +13482,7 @@ mod error_outcome_emission_tests {
             channel_id,
             scope: scope::SessionScope::Conversation { channel_id },
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event,
                 prompt_tag: "test".into(),

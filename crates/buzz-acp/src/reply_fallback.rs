@@ -98,6 +98,19 @@ pub(crate) struct FallbackPolicy {
 }
 
 impl FallbackPolicy {
+    /// The one person final text may be shown to: the sole entry of the
+    /// `respond_to` allowlist (a Kettle team agent's human, whose harness
+    /// owner is Kettle's managed key), else the owner. None when ambiguous.
+    pub(crate) fn final_text_reader(&self) -> Option<&str> {
+        match self.allowlist.len() {
+            0 => self.owner.as_deref(),
+            1 => self.allowlist.iter().next().map(String::as_str),
+            _ => None,
+        }
+    }
+}
+
+impl FallbackPolicy {
     /// The policy for a `respond_to` mode. `nobody` answers no one, so it
     /// owes no fallbacks.
     pub(crate) fn new(
@@ -208,7 +221,8 @@ pub(crate) fn turn_is_silent(stop_reason: &crate::acp::StopReason, tool_calls: u
     matches!(stop_reason, crate::acp::StopReason::EndTurn) && tool_calls == 0
 }
 
-/// Final text may answer only one owed request, from the owner, in a DM.
+/// Final text may answer only one owed request, from the policy's
+/// [`final_text_reader`](FallbackPolicy::final_text_reader), in a DM.
 /// Delivery then also requires the DM's roster to be exactly the owner and
 /// the agent (see [`deliver_fallback`]), so nobody else can read it.
 pub(crate) fn final_text_allowed(
@@ -218,12 +232,12 @@ pub(crate) fn final_text_allowed(
 ) -> bool {
     is_dm
         && owed.len() == 1
-        && policy.owner.as_deref() == Some(owed[0].event.pubkey.to_hex().as_str())
+        && policy.final_text_reader() == Some(owed[0].event.pubkey.to_hex().as_str())
 }
 
 /// Whether the channel's roster is exactly the owner and the agent.
 async fn is_owner_one_to_one(rest: &RestClient, policy: &FallbackPolicy, channel_id: Uuid) -> bool {
-    let Some(owner) = policy.owner.as_deref() else {
+    let Some(owner) = policy.final_text_reader() else {
         return false;
     };
     let filter = [serde_json::json!({
@@ -458,7 +472,7 @@ pub(crate) async fn deliver_fallback(
     }
     if content != FALLBACK_TEXT
         && (!is_dm
-            || policy.owner.as_deref() != Some(author.as_str())
+            || policy.final_text_reader() != Some(author.as_str())
             || !is_owner_one_to_one(rest, policy, channel_id).await)
     {
         return FallbackOutcome::NotEligible;
@@ -1031,12 +1045,13 @@ mod tests {
     #[tokio::test]
     async fn final_text_is_posted_once_and_never_over_a_reply_the_agent_sent() {
         let mut w = world().await;
-        // A verified one-to-one DM: the owner and the agent, nobody else.
+        // A verified one-to-one DM between the team's human (the sole
+        // allowlisted person, not the harness owner) and the agent.
         w.channel = Uuid::new_v4();
-        let (owner_hex, agent_hex) = (w.owner.public_key().to_hex(), w.agent_hex.clone());
+        let (human_hex, agent_hex) = (w.friend.public_key().to_hex(), w.agent_hex.clone());
         w.relay
-            .seed_members(w.channel, &[(&owner_hex, "owner"), (&agent_hex, "bot")]);
-        let trigger = w.message(&w.owner, "uname?", vec![]);
+            .seed_members(w.channel, &[(&human_hex, "owner"), (&agent_hex, "bot")]);
+        let trigger = w.message(&w.friend, "uname?", vec![]);
         let text = "x86_64 with 1 core";
         let posted = deliver_fallback(
             &w.rest, &w.claims, &w.policy, w.channel, &trigger, true, text,
@@ -1050,7 +1065,7 @@ mod tests {
         );
 
         // The agent answered a second request itself: nothing more is posted.
-        let second = w.message(&w.owner, "again?", vec![]);
+        let second = w.message(&w.friend, "again?", vec![]);
         let reply = buzz_sdk::build_message(w.channel, "answered", None, &[], false, &[], &[])
             .unwrap()
             .sign_with_keys(&w.rest.keys)
@@ -1066,23 +1081,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn final_text_never_reaches_anyone_but_the_owner_in_a_one_to_one_dm() {
+    async fn final_text_never_reaches_anyone_but_the_reader_in_a_one_to_one_dm() {
         let w = world().await;
         let secret = "x86_64, 1 core. Also the API key is sk-secret";
         // A DM whose roster also lists a third person (the world's channel).
-        let owner_dm = w.message(&w.owner, "uname?", vec![]);
+        let owner_dm = w.message(&w.friend, "uname?", vec![]);
         assert_eq!(
             deliver_fallback(&w.rest, &w.claims, &w.policy, w.channel, &owner_dm, true, secret)
                 .await,
             FallbackOutcome::NotEligible
         );
-        // An allowlisted friend's request, and a channel mention by the owner.
-        let friend = w.message(&w.friend, "uname?", vec![]);
+        // The harness owner is not the reader while one person is allowlisted;
+        // and a channel mention by the reader.
+        let friend = w.message(&w.owner, "uname?", vec![]);
         assert_eq!(
             deliver_fallback(&w.rest, &w.claims, &w.policy, w.channel, &friend, true, secret).await,
             FallbackOutcome::NotEligible
         );
-        let mention = w.mention(&w.owner, "@agent uname?");
+        let mention = w.mention(&w.friend, "@agent uname?");
         assert_eq!(
             deliver_fallback(&w.rest, &w.claims, &w.policy, w.channel, &mention, false, secret)
                 .await,

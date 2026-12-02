@@ -95,6 +95,20 @@ pub(crate) struct FallbackPolicy {
     /// already posted in the channel since the request. Operators set it only
     /// on agents running the experimental mesh model.
     pub(crate) post_final_text: bool,
+    /// Kettle #465 owner hotfix: the agent's model is served by the Kettle
+    /// mesh (`OPENROUTER_BASE_URL` is [`MESH_BASE_URL`]). Final text is then
+    /// on and answers any one request the policy owes, without the
+    /// single-reader, roster and relay-membership checks. The owner accepted
+    /// that the mesh is not private.
+    pub(crate) final_text_open: bool,
+}
+
+/// The Kettle mesh entry's OpenAI-compatible base URL.
+pub(crate) const MESH_BASE_URL: &str = "https://mesh.kettle.bot/v1";
+
+/// Whether a model base URL is the Kettle mesh entry.
+pub(crate) fn is_mesh_base_url(url: &str) -> bool {
+    url.trim().trim_end_matches('/') == MESH_BASE_URL
 }
 
 impl FallbackPolicy {
@@ -124,6 +138,7 @@ impl FallbackPolicy {
         if matches!(respond_to, RespondTo::Nobody) {
             return None;
         }
+        let mesh = std::env::var("OPENROUTER_BASE_URL").is_ok_and(|url| is_mesh_base_url(&url));
         Some(Self {
             owner,
             allowlist: if matches!(respond_to, RespondTo::Allowlist) {
@@ -132,7 +147,9 @@ impl FallbackPolicy {
                 HashSet::new()
             },
             team: team.clone(),
-            post_final_text: std::env::var("BUZZ_ACP_POST_FINAL_TEXT").as_deref() == Ok("1"),
+            post_final_text: std::env::var("BUZZ_ACP_POST_FINAL_TEXT").as_deref() == Ok("1")
+                || mesh,
+            final_text_open: mesh,
         })
     }
 
@@ -234,7 +251,9 @@ pub(crate) fn final_text_allowed(
     // Owner decision (Kettle #465): the mesh option is not private, so a
     // channel mention by the reader is eligible too; delivery still requires
     // that no other person is on the relay (community_is_reader_only).
-    owed.len() == 1 && policy.final_text_reader() == Some(owed[0].event.pubkey.to_hex().as_str())
+    owed.len() == 1
+        && (policy.final_text_open
+            || policy.final_text_reader() == Some(owed[0].event.pubkey.to_hex().as_str()))
 }
 
 /// Whether the channel's roster is exactly the owner and the agent.
@@ -510,6 +529,7 @@ pub(crate) async fn deliver_fallback(
         return FallbackOutcome::NotEligible;
     }
     if content != FALLBACK_TEXT
+        && !policy.final_text_open
         && (policy.final_text_reader() != Some(author.as_str())
             || (is_dm && !is_owner_one_to_one(rest, policy, channel_id).await)
             || !community_is_reader_only(rest, policy).await)
@@ -1323,6 +1343,94 @@ mod tests {
             tag_values(&w.relay.messages()[1], "e"),
             [mention.event.id.to_hex().as_str()]
         );
+    }
+
+    #[test]
+    fn only_the_kettle_mesh_base_url_opens_final_text() {
+        for url in [
+            MESH_BASE_URL,
+            "https://mesh.kettle.bot/v1/",
+            " https://mesh.kettle.bot/v1 ",
+        ] {
+            assert!(is_mesh_base_url(url), "{url}");
+        }
+        for url in [
+            "https://openrouter.ai/api/v1",
+            "https://mesh.kettle.bot",
+            "https://mesh.kettle.bot/v1/x",
+            "http://mesh.kettle.bot/v1",
+            "",
+        ] {
+            assert!(!is_mesh_base_url(url), "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn mesh_mode_posts_final_text_once_to_any_owed_request_without_reader_checks() {
+        let mut w = world().await;
+        // Two allowlisted people: no single reader. Another person is on the
+        // relay and in the channel. Mesh mode posts the final text anyway.
+        let other = Keys::generate();
+        let other_hex = other.public_key().to_hex();
+        w.policy.allowlist.insert(other_hex.clone());
+        w.policy.post_final_text = true;
+        w.policy.final_text_open = true;
+        assert_eq!(w.policy.final_text_reader(), None);
+        let (friend, agent) = (w.friend.public_key().to_hex(), w.agent_hex.clone());
+        w.relay.seed_relay_members(&[&friend, &other_hex, &agent]);
+        let mention = w.mention(&w.friend, "@agent hello world in TS?");
+        assert!(final_text_allowed(
+            &w.policy,
+            std::slice::from_ref(&mention),
+            false
+        ));
+        let text = "function hello() {}";
+        assert_eq!(
+            fallback_content(&w.policy, &StopReason::EndTurn, 2, text).as_deref(),
+            Some(text)
+        );
+        let posted = deliver_fallback(
+            &w.rest, &w.claims, &w.policy, w.channel, &mention, false, text,
+        )
+        .await;
+        assert!(matches!(posted, FallbackOutcome::Posted(_)), "{posted:?}");
+        assert_eq!(w.relay.messages()[0]["content"], text);
+        // Redelivered: posted once.
+        assert_eq!(
+            deliver_fallback(&w.rest, &w.claims, &w.policy, w.channel, &mention, false, text).await,
+            FallbackOutcome::AlreadyPosted
+        );
+        // The model sent its own (non-blank) reply: no final text over it.
+        let second = w.mention(&w.friend, "@agent again?");
+        let reply = buzz_sdk::build_message(w.channel, "sent it", None, &[], false, &[], &[])
+            .unwrap()
+            .sign_with_keys(&w.rest.keys)
+            .unwrap();
+        w.rest.submit_event(&reply).await.unwrap();
+        let before = w.relay.messages().len();
+        assert_eq!(
+            deliver_fallback(&w.rest, &w.claims, &w.policy, w.channel, &second, false, text).await,
+            FallbackOutcome::AlreadyPosted
+        );
+        assert_eq!(w.relay.messages().len(), before);
+        // Empty or whitespace final text: only the #466 path, never a post of it.
+        for blank in ["", "  \n\t"] {
+            assert_eq!(
+                fallback_content(&w.policy, &StopReason::EndTurn, 0, blank).as_deref(),
+                Some(FALLBACK_TEXT)
+            );
+            assert_eq!(
+                fallback_content(&w.policy, &StopReason::EndTurn, 2, blank),
+                None
+            );
+        }
+        // Outside mesh mode the same request is refused final text.
+        w.policy.final_text_open = false;
+        assert!(!final_text_allowed(
+            &w.policy,
+            std::slice::from_ref(&second),
+            false
+        ));
     }
 
     #[test]

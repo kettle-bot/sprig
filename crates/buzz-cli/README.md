@@ -90,6 +90,16 @@ buzz messages vote --event <event-id> --direction up
 buzz canvas get --channel <uuid>
 buzz canvas set --channel <uuid> --content "# Welcome"
 
+# Artifacts (NIP-AR, kind 45010) — raw records; verify before trusting tags
+buzz artifact get --id <uuid> [--revision <event-id>]
+buzz artifact query --type kettle.work --channel <uuid> --tag status=review
+buzz artifact query --history --id <uuid>
+buzz artifact put --type kettle.work --channel <uuid> --title "Post 3" \
+  --content '{"v":1}' --tag status=draft --create
+buzz artifact put ... --expect <revision-id>   # conflict: exit 5 + `current`
+buzz artifact put ... --create --sign-only > pending.json
+buzz artifact publish --event pending.json
+
 # Agent Memory (NIP-AE)
 buzz mem ls
 buzz mem get <slug>
@@ -144,6 +154,10 @@ The table below mirrors that tree for readers who are not at a terminal.
 | | `remove-member` | Remove a member |
 | `canvas` | `get` | Get channel canvas |
 | | `set` | Set channel canvas |
+| `artifact` | `get` | Get an artifact's head or an exact revision |
+| | `query` | List current artifacts by type/tags, or one artifact's history |
+| | `put` | Create (`--create`) or update (`--expect`) an artifact; `--sign-only` signs without publishing |
+| | `publish` | Publish a stored signed revision as is and confirm it is the head |
 | `reactions` | `add` | React to a message |
 | | `remove` | Remove a reaction |
 | | `get` | List reactions |

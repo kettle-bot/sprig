@@ -222,6 +222,9 @@ enum Cmd {
     /// Get and set channel canvas documents
     #[command(subcommand)]
     Canvas(CanvasCmd),
+    /// Read and write channel artifacts (NIP-AR, kind 45010)
+    #[command(subcommand)]
+    Artifact(ArtifactCmd),
     /// Add, remove, and list emoji reactions
     #[command(subcommand)]
     Reactions(ReactionsCmd),
@@ -1911,6 +1914,99 @@ pub enum MediaCmd {
         /// Output path. Omit or use '-' to write raw bytes to stdout.
         #[arg(short, long)]
         output: Option<String>,
+        /// Fail (`media_too_large`) instead of reading more than this many
+        /// bytes; enforced while downloading
+        #[arg(long)]
+        max_bytes: Option<u64>,
+    },
+}
+
+/// Subcommands for `buzz artifact` (NIP-AR channel artifacts).
+///
+/// Results are raw: tag values are whatever writers set. Verify before
+/// trusting.
+#[derive(Subcommand)]
+pub enum ArtifactCmd {
+    /// Print one artifact's current revision, or an exact earlier one
+    Get {
+        /// Artifact id (the `d` UUID)
+        #[arg(long)]
+        id: String,
+        /// Exact revision event id (64 hex) instead of the current head
+        #[arg(long)]
+        revision: Option<String>,
+    },
+    /// List current artifacts by type and tags, or one artifact's history.
+    /// Tag values are whatever writers set. Verify before trusting.
+    Query {
+        /// Content type, e.g. `kettle.work` (required unless --history)
+        #[arg(long = "type")]
+        artifact_type: Option<String>,
+        /// Home channel UUID; repeat to match any of several
+        #[arg(long)]
+        channel: Vec<String>,
+        /// Client tag match `name=value`. Different names AND together;
+        /// repeating a name ORs its values
+        #[arg(long)]
+        tag: Vec<String>,
+        /// Page size (default 100, max 1000)
+        #[arg(long)]
+        limit: Option<u64>,
+        /// Continue from a previous page's `next`
+        #[arg(long)]
+        cursor: Option<String>,
+        /// List the revisions of --id, newest first
+        #[arg(long, default_value_t = false)]
+        history: bool,
+        /// Artifact id for --history
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// Create or update an artifact (a full snapshot). Exactly one of
+    /// --create or --expect is required. A conflict exits 5 with `current`
+    Put {
+        /// Content type, e.g. `kettle.work`
+        #[arg(long = "type")]
+        artifact_type: String,
+        /// Home channel UUID (an update must name the current home)
+        #[arg(long)]
+        channel: String,
+        /// Display title
+        #[arg(long)]
+        title: String,
+        /// Content as a JSON object, or `-` to read it from stdin
+        #[arg(long)]
+        content: String,
+        /// Client tag `name=value` (repeatable). The snapshot replaces all
+        /// earlier client tags
+        #[arg(long)]
+        tag: Vec<String>,
+        /// Conversation anchor event id. On update, defaults to the
+        /// expected revision's root
+        #[arg(long)]
+        root: Option<String>,
+        /// Create a new artifact
+        #[arg(long, default_value_t = false)]
+        create: bool,
+        /// Artifact id (UUID). With --create, defaults to a random UUID;
+        /// with --expect, must match the expected revision
+        #[arg(long)]
+        id: Option<String>,
+        /// Update: the revision id you read and edited (becomes `prev`)
+        #[arg(long)]
+        expect: Option<String>,
+        /// Sign and print the event without publishing it
+        #[arg(long, default_value_t = false)]
+        sign_only: bool,
+    },
+    /// Publish a stored signed revision exactly as is (never re-signs), then
+    /// confirm it is the head. A failed head read, or one still showing the
+    /// event's `prev` (even after a duplicate ack), exits 2: keep the event.
+    /// Any other head exits 5
+    Publish {
+        /// File holding the event or `put --sign-only` output; `-` for stdin
+        #[arg(long)]
+        event: String,
     },
 }
 
@@ -2196,6 +2292,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Cmd::Messages(sub) => commands::messages::dispatch(sub, &client, &cli.format).await,
         Cmd::Channels(sub) => commands::channels::dispatch(sub, &client, &cli.format).await,
         Cmd::Canvas(sub) => commands::channels::dispatch_canvas(sub, &client).await,
+        Cmd::Artifact(sub) => commands::artifact::dispatch(sub, &client).await,
         Cmd::Reactions(sub) => commands::reactions::dispatch(sub, &client).await,
         Cmd::Emoji(sub) => commands::emoji::dispatch(sub, &client).await,
         Cmd::Gifs(sub) => commands::gifs::dispatch(sub, &client).await,
@@ -2366,6 +2463,7 @@ mod tests {
     fn command_inventory_is_stable() {
         let expected_groups: Vec<&str> = vec![
             "agents",
+            "artifact",
             "canvas",
             "channels",
             "dms",
@@ -2429,6 +2527,10 @@ mod tests {
         }
 
         let cmd = Cli::command();
+        assert_eq!(
+            names(&cmd, "artifact"),
+            vec!["get", "publish", "put", "query"]
+        );
         assert_eq!(
             names(&cmd, "agents"),
             vec![

@@ -16,8 +16,12 @@ pub async fn dispatch(cmd: crate::UploadCmd, client: &BuzzClient) -> Result<(), 
 
 pub async fn dispatch_media(cmd: crate::MediaCmd, client: &BuzzClient) -> Result<(), CliError> {
     match cmd {
-        crate::MediaCmd::Get { input, output } => {
-            let bytes = client.download_media(&input).await?;
+        crate::MediaCmd::Get {
+            input,
+            output,
+            max_bytes,
+        } => {
+            let bytes = client.download_media_bounded(&input, max_bytes).await?;
             match output.as_deref() {
                 Some(path) if path != "-" => {
                     std::fs::write(path, &bytes)

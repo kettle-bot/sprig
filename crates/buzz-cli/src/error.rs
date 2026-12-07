@@ -27,6 +27,16 @@ pub enum CliError {
     #[error("conflict: {0}")]
     Conflict(String),
 
+    /// A conflict that carries structured detail for the caller to reconcile
+    /// (`buzz artifact`: `expected` and `current`). Same exit code and
+    /// category as [`CliError::Conflict`]; `detail` fields are merged into
+    /// the stderr JSON object.
+    #[error("conflict: {message}")]
+    ConflictDetail {
+        message: String,
+        detail: serde_json::Map<String, serde_json::Value>,
+    },
+
     /// Requested resource was absent or tombstoned (e.g. `buzz mem get`
     /// for a slug with no head).
     #[error("{0}")]
@@ -100,7 +110,7 @@ pub fn exit_code(e: &CliError) -> i32 {
         CliError::Network(_) => 2,
         CliError::Auth(_) => 3,
         CliError::Key(_) => 3,
-        CliError::Conflict(_) => 5,
+        CliError::Conflict(_) | CliError::ConflictDetail { .. } => 5,
         CliError::NotFound(_) => 1,
         CliError::DeliveryUnknown(_) => 2,
         CliError::Other(_) => 4,
@@ -122,16 +132,21 @@ pub fn print_error(e: &CliError) {
         CliError::Network(_) => "network_error",
         CliError::Auth(_) => "auth_error",
         CliError::Key(_) => "key_error",
-        CliError::Conflict(_) => "conflict",
+        CliError::Conflict(_) | CliError::ConflictDetail { .. } => "conflict",
         CliError::NotFound(_) => "not_found",
         CliError::DeliveryUnknown(_) => "delivery_unknown",
         CliError::Other(_) => "error",
     };
-    let obj = serde_json::json!({
+    let mut obj = serde_json::json!({
         "error": category,
         "message": e.to_string(),
         "retryable": is_retryable_error(e),
     });
+    if let (CliError::ConflictDetail { detail, .. }, Some(map)) = (e, obj.as_object_mut()) {
+        for (key, value) in detail {
+            map.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+    }
     eprintln!("{}", obj);
 }
 

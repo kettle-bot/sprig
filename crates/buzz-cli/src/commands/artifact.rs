@@ -644,6 +644,30 @@ pub(crate) fn classify_head(event: &Event, head: Option<&Value>) -> HeadCheck {
 }
 
 async fn cmd_publish(client: &BuzzClient, raw: &str) -> Result<(), CliError> {
+    let out = publish(client, raw).await?;
+    print_json(&out);
+    Ok(())
+}
+
+/// Any failure to read the head back after a submit leaves the outcome
+/// open, whatever its cause (network, auth, malformed body). Report it as
+/// retryable exit 2 so the caller keeps the stored event and retries.
+fn readback_failed(e: &CliError) -> CliError {
+    CliError::Relay {
+        status: 503,
+        body: format!("submitted, but the head read failed ({e}); keep the event and retry"),
+    }
+}
+
+/// Publish a stored revision as is and confirm it is the head.
+///
+/// A head that is still this event's `prev` (or absent, on create) is a
+/// read that has not caught up, not a conflict. That includes a submit the
+/// relay acknowledged as a duplicate: the revision was accepted, so a head
+/// equal to `prev` can only be a lagging read. It is retried and, if it
+/// never catches up, reported as retryable exit 2. Only a different head
+/// is a conflict (exit 5).
+async fn publish(client: &BuzzClient, raw: &str) -> Result<Value, CliError> {
     let event = parse_stored_event(raw, &client.keys().public_key())?;
     let env = buzz_core::artifact::validate(&event)
         .map_err(|e| CliError::Usage(format!("invalid artifact: {e}")))?;
@@ -663,14 +687,11 @@ async fn cmd_publish(client: &BuzzClient, raw: &str) -> Result<(), CliError> {
         if attempt > 0 {
             tokio::time::sleep(HEAD_READ_DELAY).await;
         }
-        // A failed read leaves the outcome open: exit 2 so the caller keeps
-        // the stored event and retries.
-        let head = fetch_head(client, &id).await?;
+        let head = fetch_head(client, &id)
+            .await
+            .map_err(|e| readback_failed(&e))?;
         match classify_head(&event, head.as_ref()) {
-            HeadCheck::Ours => {
-                print_json(&json!({"id": id, "revision": event.id.to_hex()}));
-                return Ok(());
-            }
+            HeadCheck::Ours => return Ok(json!({"id": id, "revision": event.id.to_hex()})),
             HeadCheck::Other => {
                 return Err(conflict(
                     "artifact head is another revision",
@@ -1048,5 +1069,74 @@ mod tests {
         };
         assert_eq!(detail["expected"], Value::Null);
         assert_eq!(detail["current"], Value::Null);
+    }
+
+    /// A relay whose `/events` accepts the submit and whose `/query`
+    /// answers with `query_status` and `query_body`.
+    async fn readback_relay(
+        query_status: u16,
+        query_body: &'static str,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use axum::{http::StatusCode, routing::post, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app =
+            Router::new()
+                .route(
+                    "/events",
+                    post(|| async {
+                        axum::Json(json!({"event_id": "x", "accepted": true, "message": ""}))
+                    }),
+                )
+                .route(
+                    "/query",
+                    post(move || async move {
+                        (StatusCode::from_u16(query_status).unwrap(), query_body)
+                    }),
+                );
+        let server = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+        (url, server)
+    }
+
+    #[tokio::test]
+    async fn publish_readback_failure_after_submit_is_retryable_exit_2() {
+        for (status, body) in [
+            (200, "not json"),
+            (200, "{}"),
+            (403, "{\"error\":\"forbidden\"}"),
+            (401, ""),
+        ] {
+            let keys = Keys::generate();
+            let event = sign(build_revision(&args(), &create()).unwrap(), &keys);
+            let (url, server) = readback_relay(status, body).await;
+            let client = BuzzClient::new(url, keys, None, None).unwrap();
+            let err = publish(&client, &serde_json::to_string(&event).unwrap())
+                .await
+                .unwrap_err();
+            assert_eq!(crate::error::exit_code(&err), 2, "{status} {body}: {err}");
+            assert!(
+                crate::error::is_retryable_error(&err),
+                "{status} {body}: {err}"
+            );
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn publish_confirms_its_own_head() {
+        let keys = Keys::generate();
+        let event = sign(build_revision(&args(), &create()).unwrap(), &keys);
+        let head: &'static str = Box::leak(
+            serde_json::to_string(&json!([event]))
+                .unwrap()
+                .into_boxed_str(),
+        );
+        let (url, server) = readback_relay(200, head).await;
+        let client = BuzzClient::new(url, keys, None, None).unwrap();
+        let out = publish(&client, &serde_json::to_string(&event).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(out, json!({"id": ID, "revision": event.id.to_hex()}));
+        server.abort();
     }
 }

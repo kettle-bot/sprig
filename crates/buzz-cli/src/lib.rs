@@ -1914,6 +1914,10 @@ pub enum MediaCmd {
         /// Output path. Omit or use '-' to write raw bytes to stdout.
         #[arg(short, long)]
         output: Option<String>,
+        /// Fail (`media_too_large`) instead of reading more than this many
+        /// bytes; enforced while downloading
+        #[arg(long)]
+        max_bytes: Option<u64>,
     },
 }
 
@@ -1996,7 +2000,9 @@ pub enum ArtifactCmd {
         sign_only: bool,
     },
     /// Publish a stored signed revision exactly as is (never re-signs), then
-    /// confirm it is the head. A failed head read exits 2: keep the event
+    /// confirm it is the head. A failed head read, or one still showing the
+    /// event's `prev` (even after a duplicate ack), exits 2: keep the event.
+    /// Any other head exits 5
     Publish {
         /// File holding the event or `put --sign-only` output; `-` for stdin
         #[arg(long)]

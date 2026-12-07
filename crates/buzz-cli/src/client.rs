@@ -1332,8 +1332,18 @@ impl BuzzClient {
         .await
     }
 
-    /// Download a Blossom media blob using BUD-01 `t=get` auth.
-    pub async fn download_media(&self, input: &str) -> Result<bytes::Bytes, CliError> {
+    /// Download a Blossom media blob using BUD-01 `t=get` auth, reading at
+    /// most `max_bytes` of body when given.
+    ///
+    /// The cap is enforced while reading chunks (with or without a
+    /// Content-Length), so an oversized or never-ending response fails with
+    /// [`media_too_large`] before it is buffered. Error bodies are read up
+    /// to [`MEDIA_ERROR_BODY_MAX`] only.
+    pub async fn download_media_bounded(
+        &self,
+        input: &str,
+        max_bytes: Option<u64>,
+    ) -> Result<bytes::Bytes, CliError> {
         let url = media_url_from_input(&self.relay_url, input)?;
         // Use a dedicated client: 120 s timeout, no redirect forwarding.
         let client = reqwest::Client::builder()
@@ -1347,16 +1357,28 @@ impl BuzzClient {
             let client = client.clone();
             async move {
                 let auth_header = sign_blossom_get(&self.keys, &url)?;
-                let resp = self
+                let mut resp = self
                     .with_auth_tag(client.get(&url).header("Authorization", auth_header))
                     .send()
                     .await?;
                 if !resp.status().is_success() {
                     let status = resp.status().as_u16();
-                    let body = resp.text().await.unwrap_or_default();
+                    let body = read_bounded(&mut resp, MEDIA_ERROR_BODY_MAX as u64)
+                        .await
+                        .map(|(b, _)| String::from_utf8_lossy(&b).into_owned())
+                        .unwrap_or_default();
                     return Err(CliError::Relay { status, body });
                 }
-                resp.bytes().await.map_err(CliError::Network)
+                let Some(limit) = max_bytes else {
+                    return resp.bytes().await.map_err(CliError::Network);
+                };
+                if resp.content_length().is_some_and(|n| n > limit) {
+                    return Err(media_too_large(limit));
+                }
+                match read_bounded(&mut resp, limit).await? {
+                    (body, false) => Ok(body),
+                    (_, true) => Err(media_too_large(limit)),
+                }
             }
         })
         .await
@@ -1391,6 +1413,36 @@ impl BuzzClient {
         }
         Ok(resp.text().await?)
     }
+}
+
+/// Most bytes of a media error body kept for the error message.
+const MEDIA_ERROR_BODY_MAX: usize = 4096;
+
+/// The error for a media body past its byte cap. Its message starts with
+/// `media_too_large:` so callers can tell it from other failures.
+pub fn media_too_large(limit: u64) -> CliError {
+    CliError::Other(format!(
+        "media_too_large: response exceeds --max-bytes {limit}"
+    ))
+}
+
+/// Read a response body chunk by chunk, keeping at most `limit` bytes.
+/// Returns the bytes and whether the body went past `limit`; reading stops
+/// at the first chunk that crosses it, so the rest is never buffered.
+async fn read_bounded(
+    resp: &mut reqwest::Response,
+    limit: u64,
+) -> Result<(bytes::Bytes, bool), CliError> {
+    let mut buf = bytes::BytesMut::new();
+    while let Some(chunk) = resp.chunk().await.map_err(CliError::Network)? {
+        let room = limit.saturating_sub(buf.len() as u64);
+        if chunk.len() as u64 > room {
+            buf.extend_from_slice(&chunk[..room as usize]);
+            return Ok((buf.freeze(), true));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok((buf.freeze(), false))
 }
 
 /// Normalize a relay URL: ws:// → http://, wss:// → https://, strip trailing slash.
@@ -2082,6 +2134,78 @@ mod retry_policy_tests {
             1,
             "403 must not be retried"
         );
+    }
+
+    /// A capped media download fails as soon as the body passes the cap, with or
+    /// without a Content-Length, while the server still holds the connection open.
+    #[tokio::test]
+    async fn media_cap_fails_mid_stream_without_waiting_for_eof() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (headers, label) in [
+            ("transfer-encoding: chunked\r\n", "chunked"),
+            ("content-length: 1000000000\r\n", "content-length"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let head =
+                        format!("HTTP/1.1 200 OK\r\ncontent-type: image/png\r\n{headers}\r\n");
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    for _ in 0..4 {
+                        let body = if headers.starts_with("transfer") {
+                            format!("40\r\n{}\r\n", "x".repeat(64))
+                        } else {
+                            "x".repeat(64)
+                        };
+                        let _ = stream.write_all(body.as_bytes()).await;
+                        let _ = stream.flush().await;
+                    }
+                    // Hold the connection open: no EOF ever arrives.
+                    tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+                }
+            });
+            let client = test_client(&format!("http://{addr}"));
+            let started = std::time::Instant::now();
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                client.download_media_bounded(&"a".repeat(64), Some(100)),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{label}: download did not stop at the cap"));
+            let err = result.expect_err(label);
+            assert!(
+                err.to_string().starts_with("media_too_large:"),
+                "{label}: {err}"
+            );
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "{label}"
+            );
+            server.abort();
+        }
+
+        // Under the cap, with a complete body, the bytes come back intact.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+                    .await;
+            }
+        });
+        let client = test_client(&format!("http://{addr}"));
+        let body = client
+            .download_media_bounded(&"a".repeat(64), Some(5))
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"hello");
+        server.abort();
     }
 
     /// `with_retry_body` retries on `is_body()` network errors (F2: body transfer inside

@@ -1608,11 +1608,11 @@ const CONTEXT_FETCH_RETRY_DELAY: Duration = Duration::from_millis(500);
 /// Timeout for model-switch requests (`session/set_config_option`, `session/set_model`).
 const MODEL_SWITCH_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Bounded grace window for the post-cancel drain after a control-signal
-/// cancellation (steer fallback, interrupt, or explicit stop). This is a
-/// cleanup deadline, not the turn's configured max-turn wall clock — see
-/// [`AcpClient::cancel_with_cleanup_grace`] and
-/// [`classify_control_cancel_failure`].
+/// Bounded grace window for a control-signal cancellation (steer fallback,
+/// interrupt, or explicit stop), and for a stall's cancel: one absolute
+/// deadline covering the cancel writes and the drain. This is a cleanup
+/// deadline, not the turn's configured max-turn wall clock — see
+/// [`AcpClient::cancel_within`] and [`classify_control_cancel_failure`].
 const CONTROL_CANCEL_GRACE: Duration = Duration::from_secs(5);
 
 /// Bounded window a `Thread` batch waits for its busy session-owner before we
@@ -3433,10 +3433,16 @@ pub async fn run_prompt_task(
                     // Control signal received. Guard against Race 1: the turn may
                     // have completed naturally just as cancel fired.
                     if agent.acp.has_in_flight_prompt() {
-                        // Prompt is genuinely in-flight — cancel it.
+                        // Prompt is genuinely in-flight — cancel it. One
+                        // absolute grace covers the permission reply and
+                        // cancel writes as well as the drain, so a worker
+                        // that stops reading stdin can't hold its slot for
+                        // the 30 s write timeout (kettle#547). Expiry is
+                        // CancelDrainTimeout: the worker is reaped and its
+                        // stop confirmed before the lease goes back.
                         match agent
                             .acp
-                            .cancel_with_cleanup_grace(&session_id, CONTROL_CANCEL_GRACE)
+                            .cancel_within(&session_id, CONTROL_CANCEL_GRACE)
                             .await
                         {
                             Ok(stop_reason) => {
@@ -5121,8 +5127,7 @@ fn requeue_cancelled_batch(
     })
 }
 
-/// Result of classifying a failed [`AcpClient::cancel_with_cleanup_grace`]
-/// call: the [`PromptOutcome`] to report and the triggering batch's fate,
+/// Result of classifying a failed [`AcpClient::cancel_within`] call: the [`PromptOutcome`] to report and the triggering batch's fate,
 /// decided together so tests cross the exact error→outcome→batch-fate
 /// boundary the production `Err(error)` arm uses.
 struct ControlCancelFailure {
@@ -5141,9 +5146,8 @@ struct ControlCancelFailure {
 ///
 /// [`AcpError::CancelDrainTimeout`] is the expected, common case: the agent
 /// didn't stop within its bounded grace window. [`AcpError::HardTimeout`] is
-/// not expected here — [`AcpClient::cancel_with_cleanup_grace`] translates its
-/// own drain-deadline `HardTimeout` into `CancelDrainTimeout` before
-/// returning — but for defense in depth an unexpected `HardTimeout` at this
+/// not expected here — [`AcpClient::cancel_within`] translates its own
+/// deadline's `HardTimeout` into `CancelDrainTimeout` before returning — but for defense in depth an unexpected `HardTimeout` at this
 /// bounded cancellation boundary must never regain real hard-cap/dead-letter
 /// classification, so it maps to `CancelDrainTimeout(CONTROL_CANCEL_GRACE)`
 /// rather than `Timeout(Hard)`.
@@ -8218,6 +8222,58 @@ done"#
                 stopped: true,
             }
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    static CONTROL_REAP_STARTED: std::sync::Mutex<Option<std::time::Instant>> =
+        std::sync::Mutex::new(None);
+
+    #[cfg(target_os = "linux")]
+    fn control_reap_recording_start(
+        acp: &mut AcpClient,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
+        *CONTROL_REAP_STARTED.lock().unwrap() = Some(std::time::Instant::now());
+        Box::pin(acp.shutdown())
+    }
+
+    /// kettle#547: an explicit stop (`ControlSignal::Cancel`, through the
+    /// control path of [`run_prompt_task`]) whose cancel write blocks
+    /// because the worker stopped reading stdin is bounded by one grace,
+    /// writes included: the reap starts at the grace, not at the 30 s write
+    /// timeout.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_blocked_explicit_stop_write_is_reaped_at_the_grace() {
+        // Read the prompt, then never read again while a child fills the
+        // stdin pipe (via /proc), so the cancel write blocks.
+        let started = std::time::Instant::now();
+        let (result, elapsed) = run_turn(
+            "IFS= read -r line; cat /dev/zero > /proc/$$/fd/0 & sleep 60",
+            control_reap_recording_start,
+            |_, _| {},
+            Some(ControlSignal::Cancel),
+        )
+        .await;
+        assert!(
+            matches!(result.outcome, PromptOutcome::CancelDrainTimeout(g) if g == CONTROL_CANCEL_GRACE),
+            "expected CancelDrainTimeout, got {}",
+            outcome_label(&result.outcome)
+        );
+        // The stop is sent 1 s into the turn.
+        let reap_at = CONTROL_REAP_STARTED
+            .lock()
+            .unwrap()
+            .expect("reap started")
+            .duration_since(started);
+        let stop_at = Duration::from_secs(1);
+        assert!(
+            reap_at >= stop_at + CONTROL_CANCEL_GRACE
+                && reap_at < stop_at + CONTROL_CANCEL_GRACE + Duration::from_millis(1500),
+            "reap began at {reap_at:?}"
+        );
+        assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+        let mut agent = result.agent;
+        agent.acp.shutdown().await;
     }
 
     /// A turn armed with the stall rule that goes silent is stopped as

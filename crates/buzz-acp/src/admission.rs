@@ -550,6 +550,17 @@ impl Admission {
         self.release(r.id, reason);
     }
 
+    /// Forget a running turn whose worker may still be executing, without
+    /// releasing or heartbeating its lease again: the controller fences it
+    /// once the heartbeats stop, rather than granting the slot elsewhere.
+    pub fn abandon(&mut self, turn_id: &str) {
+        let Some(r) = self.running.remove(turn_id) else {
+            return;
+        };
+        self.owners.remove(&r.id);
+        tracing::warn!(lease = %r.id, "abandoning lease of an unconfirmed stop for the controller to fence");
+    }
+
     /// Release the leases of turns that ended without a result (`live` says
     /// which turn ids still run): the panic and recovery paths.
     pub fn reap(&mut self, live: impl Fn(&str) -> bool) {

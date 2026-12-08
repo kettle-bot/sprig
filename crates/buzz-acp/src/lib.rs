@@ -4463,7 +4463,7 @@ async fn run_harness(
             }
             Some(PoolEvent::Result(result)) => {
                 if let Some(adm) = admission.as_mut() {
-                    adm.finished(&result.turn_id, admission_release_reason(&result.outcome));
+                    finish_admission_turn(adm, &result);
                 }
                 // Stop the typing indicator for the completed turn's exact scope,
                 // not the whole channel — a sibling thread still running in the
@@ -5807,11 +5807,23 @@ async fn flush_admission_releases(
 }
 
 /// How a finished turn is reported when its admission lease is released.
+/// Settle a finished turn's lease. A stalled turn whose stop couldn't be
+/// confirmed may still be running: its lease is dropped here without a
+/// release, so the controller fences it instead of granting the slot again.
+fn finish_admission_turn(adm: &mut admission::Admission, result: &PromptResult) {
+    match result.outcome {
+        PromptOutcome::Timeout(TimeoutKind::Stalled { stopped: false, .. }) => {
+            adm.abandon(&result.turn_id);
+        }
+        _ => adm.finished(&result.turn_id, admission_release_reason(&result.outcome)),
+    }
+}
+
 fn admission_release_reason(outcome: &PromptOutcome) -> &'static str {
     match outcome {
         PromptOutcome::Ok(_) => "done",
         PromptOutcome::Cancelled | PromptOutcome::CancelDrainTimeout(_) => "cancelled",
-        PromptOutcome::Timeout(TimeoutKind::Stalled(_)) => "stalled",
+        PromptOutcome::Timeout(TimeoutKind::Stalled { .. }) => "stalled",
         PromptOutcome::Timeout(_) => "timeout",
         PromptOutcome::Error(_)
         | PromptOutcome::ProjectContextIndeterminate(_)
@@ -6039,7 +6051,8 @@ fn handle_prompt_result(
                 } else {
                     hard_timeout_fate_suffix = Some(" — requeued for retry (recently active)");
                 }
-            } else if let PromptOutcome::Timeout(TimeoutKind::Stalled(kind)) = result.outcome {
+            } else if let PromptOutcome::Timeout(TimeoutKind::Stalled { kind, .. }) = result.outcome
+            {
                 // The stall rule gives the slot back instead of retrying: the
                 // same model or tool would stall the same way. The user gets
                 // the rule's notice and re-mentions to try again.
@@ -6126,7 +6139,7 @@ fn handle_prompt_result(
         PromptOutcome::ProjectContextIndeterminate(_) => "project_context_indeterminate",
         PromptOutcome::Timeout(TimeoutKind::Idle) => "idle_timeout",
         PromptOutcome::Timeout(TimeoutKind::Hard { .. }) => "hard_timeout",
-        PromptOutcome::Timeout(TimeoutKind::Stalled(_)) => "stalled",
+        PromptOutcome::Timeout(TimeoutKind::Stalled { .. }) => "stalled",
         PromptOutcome::AgentExited => "exited",
         PromptOutcome::Cancelled => "cancelled",
         PromptOutcome::CancelDrainTimeout(_) => "cancel_drain_timeout",
@@ -12887,7 +12900,10 @@ mod error_outcome_emission_tests {
                 cancelled_events: vec![],
                 cancel_reason: None,
             };
-            let outcome = PromptOutcome::Timeout(TimeoutKind::Stalled(kind));
+            let outcome = PromptOutcome::Timeout(TimeoutKind::Stalled {
+                kind,
+                stopped: true,
+            });
             assert_eq!(admission_release_reason(&outcome), "stalled");
 
             let agent = dummy_agent(0).await;
@@ -13728,6 +13744,71 @@ mod admission_dispatch_tests {
             line,
             serde_json::json!({"op":"release","lease":id,"reason":"cancelled"})
         );
+    }
+
+    fn reap_acp_slowly(
+        acp: &mut crate::acp::AcpClient,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            acp.shutdown().await
+        })
+    }
+
+    fn reap_acp_unconfirmed(
+        acp: &mut crate::acp::AcpClient,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
+        Box::pin(async move {
+            // Stop it for real (no leaked test process), but report what a
+            // timed-out or failed wait gives.
+            let _ = acp.shutdown().await;
+            false
+        })
+    }
+
+    /// A stalled worker that dies during the cancel is reaped before its turn
+    /// reports, so the lease goes back as `stalled` only after a confirmed
+    /// exit; an unconfirmed exit releases nothing and stops heartbeating the
+    /// lease, leaving the container for hostd to fence.
+    #[tokio::test]
+    async fn a_stalled_lease_is_released_only_after_a_confirmed_stop() {
+        let script = "IFS= read -r line; IFS= read -r line; exit 0";
+
+        // Delayed reap: the result (and so the release) waits for it.
+        let (mut adm, mut rx, id) = running_lease("stall-turn");
+        let (result, elapsed) = pool::tests::run_stalled_turn(script, reap_acp_slowly).await;
+        assert!(elapsed >= Duration::from_millis(700), "{elapsed:?}");
+        assert!(
+            rx.try_recv().is_err(),
+            "nothing released while the worker is stopping"
+        );
+        finish_admission_turn(&mut adm, &result);
+        let line: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(
+            line,
+            serde_json::json!({"op":"release","lease":id,"reason":"stalled"})
+        );
+        let mut agent = result.agent;
+        agent.acp.shutdown().await;
+
+        // Failed reap: no release, and the lease drops out of heartbeats.
+        let (mut adm, mut rx, id) = running_lease("stall-turn");
+        let (result, _) = pool::tests::run_stalled_turn(script, reap_acp_unconfirmed).await;
+        assert!(matches!(
+            result.outcome,
+            PromptOutcome::Timeout(TimeoutKind::Stalled { stopped: false, .. })
+        ));
+        finish_admission_turn(&mut adm, &result);
+        assert!(
+            rx.try_recv().is_err(),
+            "an unconfirmed stop releases nothing"
+        );
+        adm.tick(tokio::time::Instant::now());
+        while let Ok(line) = rx.try_recv() {
+            assert!(!line.contains(&id), "abandoned lease still sent: {line}");
+        }
+        let mut agent = result.agent;
+        agent.acp.shutdown().await;
     }
 
     fn reap_unconfirmed(

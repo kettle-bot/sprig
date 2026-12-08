@@ -553,6 +553,13 @@ pub struct CliArgs {
     /// ignored (the watermark stays at startup time).
     #[arg(long, env = "BUZZ_ACP_REPLAY_FLOOR")]
     pub replay_floor: Option<u64>,
+
+    /// Unix socket of an external admission controller. When set, every turn
+    /// dispatched for a channel event first needs a lease from it (see
+    /// `admission.rs`); while it is unreachable, work waits. Unset: dispatch
+    /// is unchanged.
+    #[arg(long, env = "BUZZ_ACP_ADMISSION_SOCKET")]
+    pub admission_socket: Option<std::path::PathBuf>,
 }
 
 /// Merged NIP-01 subscription filter for a single channel.
@@ -647,6 +654,9 @@ pub struct Config {
     /// woken lazy pool is torn back down to the empty-slot state. 0 = disabled.
     /// Only meaningful when `lazy_pool` is true.
     pub idle_pool_sleep_secs: u64,
+    /// External admission controller socket (`--admission-socket` /
+    /// `BUZZ_ACP_ADMISSION_SOCKET`). None: no admission control.
+    pub admission_socket: Option<std::path::PathBuf>,
     /// Optional unix-seconds replay floor for the startup watermark
     /// (`--replay-floor` / `BUZZ_ACP_REPLAY_FLOOR`), set by a publish-first
     /// mention send so the first REQ replays past the already-published
@@ -1248,6 +1258,7 @@ impl Config {
             exit_after_inactivity_secs: args.exit_after_inactivity,
             lazy_pool: args.lazy_pool,
             idle_pool_sleep_secs: args.idle_pool_sleep,
+            admission_socket: args.admission_socket.filter(|p| !p.as_os_str().is_empty()),
             replay_floor_unix: args.replay_floor,
             agent_owner: args.agent_owner.map(|s| s.trim().to_ascii_lowercase()),
             no_base_prompt: args.no_base_prompt,
@@ -1654,6 +1665,7 @@ mod tests {
             exit_after_inactivity_secs: 0,
             lazy_pool: false,
             idle_pool_sleep_secs: 0,
+            admission_socket: None,
             replay_floor_unix: None,
             agent_owner: None,
             no_base_prompt: false,
@@ -2429,6 +2441,25 @@ channels = "ALL"
             "300",
         ]);
         assert_eq!(configured.idle_pool_sleep, 300);
+    }
+
+    #[test]
+    fn admission_socket_defaults_unset_and_accepts_cli_value() {
+        let key = "0".repeat(64);
+        let default = CliArgs::parse_from(["buzz-acp", "--private-key", &key]);
+        assert_eq!(default.admission_socket, None);
+
+        let configured = CliArgs::parse_from([
+            "buzz-acp",
+            "--private-key",
+            &key,
+            "--admission-socket",
+            "/run/kettle/slots/slots.sock",
+        ]);
+        assert_eq!(
+            configured.admission_socket.as_deref(),
+            Some(std::path::Path::new("/run/kettle/slots/slots.sock"))
+        );
     }
 
     #[test]

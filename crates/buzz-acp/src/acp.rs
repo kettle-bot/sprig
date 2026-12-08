@@ -430,7 +430,10 @@ impl AcpClient {
     /// `Drop` only calls `start_kill()` (sends SIGKILL but doesn't reap).
     /// Call this when you need guaranteed cleanup — e.g., in `run_models`
     /// before process exit.
-    pub async fn shutdown(&mut self) {
+    ///
+    /// Returns true only when the child's exit was observed; false when the
+    /// wait failed or timed out (the process may still be running).
+    pub async fn shutdown(&mut self) -> bool {
         // Kill the entire process group when possible. The child was spawned
         // with process_group(0), so its PID == its PGID. Killing the group
         // ensures subprocesses (MCP servers, tool processes) are cleaned up
@@ -448,9 +451,15 @@ impl AcpClient {
         // give up and let Drop/OS handle it. An unbounded wait here would
         // wedge the harness during respawn or shutdown if a child is stuck.
         match tokio::time::timeout(std::time::Duration::from_secs(5), self.child.wait()).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => tracing::debug!("child wait error after kill: {e}"),
-            Err(_) => tracing::warn!("child did not exit within 5s after SIGKILL — abandoning"),
+            Ok(Ok(_)) => true,
+            Ok(Err(e)) => {
+                tracing::debug!("child wait error after kill: {e}");
+                false
+            }
+            Err(_) => {
+                tracing::warn!("child did not exit within 5s after SIGKILL — abandoning");
+                false
+            }
         }
     }
 

@@ -561,12 +561,14 @@ impl Admission {
         tracing::warn!(lease = %r.id, "abandoning lease of an unconfirmed stop for the controller to fence");
     }
 
-    /// Release the leases of turns that ended without a result (`live` says
-    /// which turn ids still run): the panic and recovery paths.
+    /// Drop the leases of turns that ended without a result (`live` says
+    /// which turn ids still run): the panic and recovery paths. Nothing
+    /// confirmed that such a worker stopped, so the lease is abandoned, not
+    /// released: the controller fences it once its heartbeats stop.
     pub fn reap(&mut self, live: impl Fn(&str) -> bool) {
         let gone: Vec<String> = self.running.keys().filter(|t| !live(t)).cloned().collect();
         for t in gone {
-            self.finished(&t, "error");
+            self.abandon(&t);
         }
     }
 
@@ -1591,16 +1593,26 @@ mod tests {
         r.adm.retain_waiting(|_| false);
         assert!(r.sent().is_empty());
 
-        // A turn that vanished without a result.
+        // A turn that vanished without a result (a task panic) next to a
+        // sibling that still runs: nothing confirmed its worker stopped, so
+        // its lease is abandoned (no release, no heartbeat) for the
+        // controller to fence, while the sibling keeps heartbeating.
         let c = conversation();
         let id_c = r.run(&batch(&c, vec![event("c", None)]), "turn-c");
-        r.adm.reap(|t| t == "turn-c");
+        let s = conversation();
+        let id_s = r.run(&batch(&s, vec![event("s", None)]), "turn-s");
+        r.adm.reap(|t| t == "turn-c" || t == "turn-s");
         assert!(r.sent().is_empty(), "still running");
-        r.adm.reap(|_| false);
+        r.adm.reap(|t| t == "turn-s");
+        assert!(r.sent().is_empty(), "a panicked turn releases nothing");
+        r.adm.tick(r.at(10));
         assert_eq!(
             r.sent(),
-            vec![serde_json::json!({"op":"release","lease":id_c,"reason":"error"})]
+            vec![serde_json::json!({"op":"heartbeat","leases":[id_s]})]
         );
+        assert_ne!(id_c, id_s);
+        r.adm.finished("turn-s", "done");
+        r.sent();
 
         // Shutdown.
         let d = conversation();

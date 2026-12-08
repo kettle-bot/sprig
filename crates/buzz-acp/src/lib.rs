@@ -5806,19 +5806,24 @@ async fn flush_admission_releases(
     }
 }
 
-/// How a finished turn is reported when its admission lease is released.
-/// Settle a finished turn's lease. A stalled turn whose stop couldn't be
-/// confirmed may still be running: its lease is dropped here without a
-/// release, so the controller fences it instead of granting the slot again.
+/// Settle a finished turn's lease. A worker whose stop couldn't be confirmed
+/// (a stall, or a worker replaced after a timeout, exit or failed cancel)
+/// may still be running: its lease is dropped here without a release, so
+/// the controller fences it instead of granting the slot again.
 fn finish_admission_turn(adm: &mut admission::Admission, result: &PromptResult) {
-    match result.outcome {
-        PromptOutcome::Timeout(TimeoutKind::Stalled { stopped: false, .. }) => {
-            adm.abandon(&result.turn_id);
-        }
-        _ => adm.finished(&result.turn_id, admission_release_reason(&result.outcome)),
+    let unconfirmed = result.stop_unconfirmed
+        || matches!(
+            result.outcome,
+            PromptOutcome::Timeout(TimeoutKind::Stalled { stopped: false, .. })
+        );
+    if unconfirmed {
+        adm.abandon(&result.turn_id);
+    } else {
+        adm.finished(&result.turn_id, admission_release_reason(&result.outcome));
     }
 }
 
+/// How a finished turn is reported when its admission lease is released.
 fn admission_release_reason(outcome: &PromptOutcome) -> &'static str {
     match outcome {
         PromptOutcome::Ok(_) => "done",
@@ -6308,13 +6313,7 @@ fn handle_prompt_result(
             pool.return_agent(result.agent);
         }
         PromptOutcome::Error(ref e) => {
-            let is_transport_error = matches!(
-                e,
-                acp::AcpError::Io(_)
-                    | acp::AcpError::WriteTimeout(_)
-                    | acp::AcpError::Timeout(_)
-                    | acp::AcpError::Protocol(_)
-            );
+            let is_transport_error = e.is_transport();
             let error_code = match &e {
                 acp::AcpError::AgentError { code, .. } => Some(*code),
                 _ => None,
@@ -11307,6 +11306,7 @@ mod error_outcome_emission_tests {
         let (respawn_tx, _respawn_rx) = mpsc::channel(8);
         let mut respawn_tasks = tokio::task::JoinSet::new();
         let result = PromptResult {
+            stop_unconfirmed: false,
             agent,
             source: PromptSource::Channel(scope::SessionScope::Conversation { channel_id }),
             turn_id: "test-turn-id".into(),
@@ -11387,6 +11387,7 @@ mod error_outcome_emission_tests {
         let (respawn_tx, _respawn_rx) = mpsc::channel(8);
         let mut respawn_tasks = tokio::task::JoinSet::new();
         let result = PromptResult {
+            stop_unconfirmed: false,
             agent,
             source: PromptSource::Channel(scope::SessionScope::Conversation { channel_id }),
             turn_id: "test-turn-id".into(),
@@ -11508,6 +11509,7 @@ mod error_outcome_emission_tests {
         let (respawn_tx, _respawn_rx) = mpsc::channel(8);
         let mut respawn_tasks = tokio::task::JoinSet::new();
         let result = PromptResult {
+            stop_unconfirmed: false,
             agent,
             source: PromptSource::Channel(scope::SessionScope::Conversation { channel_id }),
             turn_id: "test-turn-id".into(),
@@ -11575,6 +11577,7 @@ mod error_outcome_emission_tests {
         let observer = ObserverHandle::in_process();
 
         let result = PromptResult {
+            stop_unconfirmed: false,
             agent,
             source: PromptSource::Channel(scope::SessionScope::Conversation {
                 channel_id: Uuid::new_v4(),
@@ -11845,6 +11848,7 @@ mod error_outcome_emission_tests {
             let mut respawn_tasks = tokio::task::JoinSet::new();
             let observer = ObserverHandle::in_process();
             let result = PromptResult {
+                stop_unconfirmed: false,
                 agent,
                 source: PromptSource::Channel(scope::SessionScope::Conversation {
                     channel_id: Uuid::new_v4(),
@@ -11942,6 +11946,7 @@ mod error_outcome_emission_tests {
             let (respawn_tx, _respawn_rx) = mpsc::channel(8);
             let mut respawn_tasks = tokio::task::JoinSet::new();
             let result = PromptResult {
+                stop_unconfirmed: false,
                 agent,
                 source: PromptSource::Channel(scope::SessionScope::Conversation { channel_id }),
                 turn_id: "test-turn-id".to_string(),
@@ -12051,6 +12056,7 @@ mod error_outcome_emission_tests {
             let (respawn_tx, _respawn_rx) = mpsc::channel(8);
             let mut respawn_tasks = tokio::task::JoinSet::new();
             let result = PromptResult {
+                stop_unconfirmed: false,
                 agent,
                 source: PromptSource::Channel(scope::SessionScope::Conversation { channel_id }),
                 turn_id: "test-turn-id".to_string(),
@@ -12144,6 +12150,7 @@ mod error_outcome_emission_tests {
             cancel_reason: None,
         };
         let result = PromptResult {
+            stop_unconfirmed: false,
             agent,
             source: PromptSource::Channel(scope::SessionScope::Conversation { channel_id }),
             turn_id: "test-turn-id".to_string(),
@@ -12241,6 +12248,7 @@ mod error_outcome_emission_tests {
             cancel_reason: None,
         };
         let result = PromptResult {
+            stop_unconfirmed: false,
             agent,
             source: PromptSource::Channel(scope::SessionScope::Conversation { channel_id }),
             turn_id: "test-turn-id".to_string(),
@@ -12363,6 +12371,7 @@ mod error_outcome_emission_tests {
         let observer = ObserverHandle::in_process();
         let grace = std::time::Duration::from_secs(5);
         let result = PromptResult {
+            stop_unconfirmed: false,
             agent,
             source: PromptSource::Channel(scope::SessionScope::Conversation { channel_id }),
             turn_id: "test-turn-id".to_string(),
@@ -12494,6 +12503,7 @@ mod error_outcome_emission_tests {
         let observer = ObserverHandle::in_process();
         let grace = std::time::Duration::from_secs(5);
         let result = PromptResult {
+            stop_unconfirmed: false,
             agent,
             source: PromptSource::Channel(scope::SessionScope::Conversation {
                 channel_id: Uuid::new_v4(),
@@ -12627,6 +12637,7 @@ mod error_outcome_emission_tests {
         let (respawn_tx, _respawn_rx) = mpsc::channel(8);
         let mut respawn_tasks = tokio::task::JoinSet::new();
         let result = PromptResult {
+            stop_unconfirmed: false,
             agent,
             source: PromptSource::Channel(session_scope.clone()),
             turn_id: "indeterminate-project".into(),
@@ -12783,6 +12794,7 @@ mod error_outcome_emission_tests {
         let (respawn_tx, _respawn_rx) = mpsc::channel(8);
         let mut respawn_tasks = tokio::task::JoinSet::new();
         let result = PromptResult {
+            stop_unconfirmed: false,
             agent,
             source: PromptSource::Channel(scope::SessionScope::Conversation { channel_id }),
             turn_id: "test-turn-id".to_string(),
@@ -12934,6 +12946,7 @@ mod error_outcome_emission_tests {
             let (respawn_tx, _respawn_rx) = mpsc::channel(8);
             let mut respawn_tasks = tokio::task::JoinSet::new();
             let result = PromptResult {
+                stop_unconfirmed: false,
                 agent,
                 source: PromptSource::Channel(scope::SessionScope::Conversation { channel_id }),
                 turn_id: "test-turn-id".to_string(),
@@ -13047,6 +13060,7 @@ mod error_outcome_emission_tests {
         let (respawn_tx, _respawn_rx) = mpsc::channel(8);
         let mut respawn_tasks = tokio::task::JoinSet::new();
         let result = PromptResult {
+            stop_unconfirmed: false,
             agent,
             source: PromptSource::Channel(scope::SessionScope::Conversation { channel_id }),
             turn_id: "test-turn-id".to_string(),
@@ -13275,6 +13289,7 @@ mod error_outcome_emission_tests {
         let (respawn_tx, _respawn_rx) = mpsc::channel(8);
         let mut respawn_tasks = tokio::task::JoinSet::new();
         let result = PromptResult {
+            stop_unconfirmed: false,
             agent,
             source: PromptSource::Channel(scope::SessionScope::Conversation { channel_id }),
             turn_id: "test-turn-id".to_string(),
@@ -13717,6 +13732,7 @@ mod admission_dispatch_tests {
             // The worker takes a while to stop.
             tokio::time::sleep(delay).await;
             let _ = result_tx.send(PromptResult {
+                stop_unconfirmed: false,
                 agent,
                 source: pool::PromptSource::Heartbeat,
                 turn_id: "turn-1".into(),
@@ -13811,6 +13827,140 @@ mod admission_dispatch_tests {
         agent.acp.shutdown().await;
     }
 
+    /// The lease outcome of one non-stall turn under admission: the
+    /// broker-facing line it produced (None: no release, and the lease is
+    /// gone from heartbeats too).
+    async fn lease_after_turn(script: &str, reap: pool::ReapAcp) -> Option<serde_json::Value> {
+        lease_after(script, reap, false, |_| {}, None).await
+    }
+
+    /// [`lease_after_turn`], optionally on a new session whose
+    /// `initial_message` turn is the one that times out.
+    async fn lease_after(
+        script: &str,
+        reap: pool::ReapAcp,
+        initial_message: bool,
+        configure: impl FnOnce(&mut pool::PromptContext),
+        control: Option<pool::ControlSignal>,
+    ) -> Option<serde_json::Value> {
+        let (mut adm, mut rx, id) = running_lease("stall-turn");
+        let (result, _) = pool::tests::run_turn(
+            script,
+            reap,
+            |ctx, agent| {
+                ctx.idle_timeout = Duration::from_millis(300);
+                if initial_message {
+                    ctx.initial_message = Some("orient yourself".into());
+                    agent.state.sessions.clear();
+                }
+                configure(ctx);
+            },
+            control,
+        )
+        .await;
+        finish_admission_turn(&mut adm, &result);
+        let released = rx
+            .try_recv()
+            .ok()
+            .map(|l| serde_json::from_str::<serde_json::Value>(&l).unwrap());
+        match &released {
+            Some(line) => assert_eq!(line["lease"], id),
+            None => {
+                adm.tick(tokio::time::Instant::now());
+                while let Ok(line) = rx.try_recv() {
+                    assert!(!line.contains(&id), "abandoned lease still sent: {line}");
+                }
+            }
+        }
+        let mut agent = result.agent;
+        agent.acp.shutdown().await;
+        released.map(|l| l["reason"].clone())
+    }
+
+    /// Idle timeouts and protocol EOF replace the worker. Its lease goes
+    /// back only after an acknowledged cancel or a confirmed exit; an
+    /// unconfirmed exit leaves it for hostd to fence.
+    #[tokio::test]
+    async fn replaced_workers_release_only_after_a_confirmed_stop() {
+        // Idle timeout; the agent acknowledges the cancel. No reap is
+        // needed, so even a failing one doesn't hold the lease.
+        let acked = r#"IFS= read -r line; IFS= read -r line
+printf '%s\n' '{"jsonrpc":"2.0","id":0,"result":{"stopReason":"cancelled"}}'
+sleep 30"#;
+        assert_eq!(
+            lease_after_turn(acked, reap_acp_unconfirmed).await,
+            Some(serde_json::json!("timeout"))
+        );
+        // Idle timeout; the cancel fails (an error reply), so the stop rests
+        // on the reap.
+        let refused = r#"IFS= read -r line; IFS= read -r line
+printf '%s\n' '{"jsonrpc":"2.0","id":0,"error":{"code":-32603,"message":"no"}}'
+sleep 30"#;
+        assert_eq!(
+            lease_after_turn(refused, reap_acp_slowly).await,
+            Some(serde_json::json!("timeout"))
+        );
+        assert_eq!(lease_after_turn(refused, reap_acp_unconfirmed).await, None);
+        // The same acknowledged cancel on a new session's initial message.
+        let initial_acked = r#"IFS= read -r line
+printf '%s\n' '{"jsonrpc":"2.0","id":0,"result":{"sessionId":"live-session"}}'
+IFS= read -r line; IFS= read -r line
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"stopReason":"cancelled"}}'
+sleep 30"#;
+        assert_eq!(
+            lease_after(initial_acked, reap_acp_unconfirmed, true, |_| {}, None).await,
+            Some(serde_json::json!("timeout"))
+        );
+        // Hard cap: the turn is cut with no acknowledgement.
+        let silent = "IFS= read -r line; sleep 30";
+        let hard = |ctx: &mut pool::PromptContext| {
+            ctx.idle_timeout = Duration::from_secs(20);
+            ctx.max_turn_duration = Duration::from_millis(500);
+        };
+        assert_eq!(
+            lease_after(silent, crate::pool::reap_acp, false, hard, None).await,
+            Some(serde_json::json!("timeout"))
+        );
+        assert_eq!(
+            lease_after(silent, reap_acp_unconfirmed, false, hard, None).await,
+            None
+        );
+        // An explicit stop the agent ignores while it keeps streaming: the
+        // bounded cancel drain expires and the worker is replaced.
+        let ignores = r#"IFS= read -r line; IFS= read -r line
+while :; do printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"live-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"."}}}}'; sleep 0.2; done"#;
+        let slow = |ctx: &mut pool::PromptContext| ctx.idle_timeout = Duration::from_secs(20);
+        let stop = Some(pool::ControlSignal::Cancel);
+        assert_eq!(
+            lease_after(ignores, crate::pool::reap_acp, false, slow, stop.clone()).await,
+            Some(serde_json::json!("cancelled"))
+        );
+        assert_eq!(
+            lease_after(ignores, reap_acp_unconfirmed, false, slow, stop).await,
+            None
+        );
+        // A worker that closes stdin mid-prompt and keeps running: the
+        // explicit stop's cancel write fails (a transport error), and the
+        // lease goes back only after a confirmed exit.
+        let deaf = "IFS= read -r line; exec 0<&-; sleep 30";
+        let stop = Some(pool::ControlSignal::Cancel);
+        assert_eq!(
+            lease_after(deaf, reap_acp_slowly, false, slow, stop.clone()).await,
+            Some(serde_json::json!("error"))
+        );
+        assert_eq!(
+            lease_after(deaf, reap_acp_unconfirmed, false, slow, stop).await,
+            None
+        );
+        // Protocol EOF: stdout closes but the process lives on.
+        let eof = "IFS= read -r line; exec 1>&-; sleep 30";
+        assert_eq!(
+            lease_after_turn(eof, crate::pool::reap_acp).await,
+            Some(serde_json::json!("error"))
+        );
+        assert_eq!(lease_after_turn(eof, reap_acp_unconfirmed).await, None);
+    }
+
     fn reap_unconfirmed(
         agent: &mut pool::OwnedAgent,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
@@ -13834,6 +13984,7 @@ mod admission_dispatch_tests {
             pool.join_set.spawn(async move {
                 tokio::time::sleep(delay).await;
                 let _ = result_tx.send(PromptResult {
+                    stop_unconfirmed: false,
                     agent,
                     source: pool::PromptSource::Heartbeat,
                     turn_id: "turn-1".into(),

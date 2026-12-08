@@ -434,6 +434,18 @@ fn build_client_capabilities() -> serde_json::Value {
     })
 }
 
+impl AcpError {
+    /// A transport or protocol failure: the pipe to the agent is broken or
+    /// out of step, so the worker is replaced. The process may still be
+    /// running.
+    pub fn is_transport(&self) -> bool {
+        matches!(
+            self,
+            Self::Io(_) | Self::WriteTimeout(_) | Self::Timeout(_) | Self::Protocol(_)
+        )
+    }
+}
+
 impl AcpClient {
     /// Kill the agent subprocess and wait for it to exit (no zombies).
     ///

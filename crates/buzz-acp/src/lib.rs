@@ -6313,13 +6313,7 @@ fn handle_prompt_result(
             pool.return_agent(result.agent);
         }
         PromptOutcome::Error(ref e) => {
-            let is_transport_error = matches!(
-                e,
-                acp::AcpError::Io(_)
-                    | acp::AcpError::WriteTimeout(_)
-                    | acp::AcpError::Timeout(_)
-                    | acp::AcpError::Protocol(_)
-            );
+            let is_transport_error = e.is_transport();
             let error_code = match &e {
                 acp::AcpError::AgentError { code, .. } => Some(*code),
                 _ => None,
@@ -13943,6 +13937,19 @@ while :; do printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{
         );
         assert_eq!(
             lease_after(ignores, reap_acp_unconfirmed, false, slow, stop).await,
+            None
+        );
+        // A worker that closes stdin mid-prompt and keeps running: the
+        // explicit stop's cancel write fails (a transport error), and the
+        // lease goes back only after a confirmed exit.
+        let deaf = "IFS= read -r line; exec 0<&-; sleep 30";
+        let stop = Some(pool::ControlSignal::Cancel);
+        assert_eq!(
+            lease_after(deaf, reap_acp_slowly, false, slow, stop.clone()).await,
+            Some(serde_json::json!("error"))
+        );
+        assert_eq!(
+            lease_after(deaf, reap_acp_unconfirmed, false, slow, stop).await,
             None
         );
         // Protocol EOF: stdout closes but the process lives on.

@@ -2528,7 +2528,7 @@ fn needs_confirmed_stop(outcome: &PromptOutcome) -> bool {
         PromptOutcome::AgentExited
             | PromptOutcome::Timeout(TimeoutKind::Idle | TimeoutKind::Hard { .. })
             | PromptOutcome::CancelDrainTimeout(_)
-    )
+    ) || matches!(outcome, PromptOutcome::Error(e) if e.is_transport())
 }
 
 /// Return the agent with the turn's outcome. `reap` is `None` when the agent
@@ -3436,7 +3436,7 @@ pub async fn run_prompt_task(
                         // Prompt is genuinely in-flight — cancel it.
                         match agent
                             .acp
-                            .cancel_with_cleanup_grace(&session_id, CONTROL_CANCEL_GRACE)
+                            .cancel_within(&session_id, CONTROL_CANCEL_GRACE)
                             .await
                         {
                             Ok(stop_reason) => {
@@ -8032,7 +8032,7 @@ done"#
     /// Run one channel turn through [`run_prompt_task`] against the fake
     /// ACP `script` (an existing session, so the first line it reads is the
     /// prompt), reaping with `reap`; `configure` adjusts the context and the
-    /// agent; `control` is sent 300 ms into the turn. Returns
+    /// agent; `control` is sent 1 s into the turn. Returns
     /// the result and how long the task took.
     pub(crate) async fn run_turn(
         script: &str,
@@ -8126,7 +8126,7 @@ done"#
         let control_rx = control.map(|signal| {
             let (tx, rx) = tokio::sync::oneshot::channel();
             tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
                 let _ = tx.send(signal);
             });
             rx

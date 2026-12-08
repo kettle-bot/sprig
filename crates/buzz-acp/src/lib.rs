@@ -21,6 +21,7 @@ mod recovery_wake;
 mod relay;
 mod run_task;
 mod runtime;
+mod stall;
 use runtime::{AgentRuntime, PoolStartup, SessionMode};
 mod scope;
 mod setup_mode;
@@ -5706,12 +5707,6 @@ fn failure_notice_thread_tags(
     }
 }
 
-/// Spawn a task that posts a user-visible failure notice to the relay.
-///
-/// Shared by the hard-cap immediate dead-letter path and the retries-exhausted
-/// dead-letter path so neither duplicates the tokio::spawn block. An edit
-/// whose original was not resolved at admission gets one more lookup here, so
-/// a transient fetch failure does not detach the notice from its thread.
 /// Stops a returned worker; true only when its exit was confirmed.
 type ReapWorker =
     for<'a> fn(
@@ -5816,6 +5811,7 @@ fn admission_release_reason(outcome: &PromptOutcome) -> &'static str {
     match outcome {
         PromptOutcome::Ok(_) => "done",
         PromptOutcome::Cancelled | PromptOutcome::CancelDrainTimeout(_) => "cancelled",
+        PromptOutcome::Timeout(TimeoutKind::Stalled(_)) => "stalled",
         PromptOutcome::Timeout(_) => "timeout",
         PromptOutcome::Error(_)
         | PromptOutcome::ProjectContextIndeterminate(_)
@@ -5892,6 +5888,12 @@ fn spawn_admission_effects(rest: relay::RestClient) -> mpsc::UnboundedSender<adm
     tx
 }
 
+/// Spawn a task that posts a user-visible failure notice to the relay.
+///
+/// Shared by the hard-cap immediate dead-letter path and the retries-exhausted
+/// dead-letter path so neither duplicates the tokio::spawn block. An edit
+/// whose original was not resolved at admission gets one more lookup here, so
+/// a transient fetch failure does not detach the notice from its thread.
 fn spawn_failure_notice(
     rest_client: Option<&relay::RestClient>,
     batch: &FlushBatch,
@@ -6037,6 +6039,17 @@ fn handle_prompt_result(
                 } else {
                     hard_timeout_fate_suffix = Some(" — requeued for retry (recently active)");
                 }
+            } else if let PromptOutcome::Timeout(TimeoutKind::Stalled(kind)) = result.outcome {
+                // The stall rule gives the slot back instead of retrying: the
+                // same model or tool would stall the same way. The user gets
+                // the rule's notice and re-mentions to try again.
+                tracing::warn!(
+                    channel_id = %batch.channel_id,
+                    events = batch.events.len(),
+                    stall = ?kind,
+                    "dropping batch after turn stall"
+                );
+                spawn_failure_notice(rest_client, &batch, kind.notice().to_string());
             } else if matches!(
                 &result.outcome,
                 PromptOutcome::Error(acp::AcpError::AgentError { code: -32002, message })
@@ -6113,6 +6126,7 @@ fn handle_prompt_result(
         PromptOutcome::ProjectContextIndeterminate(_) => "project_context_indeterminate",
         PromptOutcome::Timeout(TimeoutKind::Idle) => "idle_timeout",
         PromptOutcome::Timeout(TimeoutKind::Hard { .. }) => "hard_timeout",
+        PromptOutcome::Timeout(TimeoutKind::Stalled(_)) => "stalled",
         PromptOutcome::AgentExited => "exited",
         PromptOutcome::Cancelled => "cancelled",
         PromptOutcome::CancelDrainTimeout(_) => "cancel_drain_timeout",
@@ -6183,6 +6197,7 @@ fn handle_prompt_result(
                         config.max_turn_duration_secs, suffix
                     )
                 }
+                "stalled" => "Agent turn stalled (no progress) — batch dropped".to_string(),
                 _ => "Agent session timed out due to inactivity".to_string(),
             };
             emit_turn_error(&death_message, None);
@@ -10472,6 +10487,7 @@ mod build_mcp_servers_tests {
             lazy_pool: false,
             idle_pool_sleep_secs: 0,
             admission_socket: None,
+            stall: None,
             replay_floor_unix: None,
             agent_owner: None,
             no_base_prompt: false,
@@ -11169,6 +11185,7 @@ mod error_outcome_emission_tests {
             lazy_pool: false,
             idle_pool_sleep_secs: 0,
             admission_socket: None,
+            stall: None,
             replay_floor_unix: None,
             agent_owner: None,
             no_base_prompt: false,
@@ -12786,6 +12803,161 @@ mod error_outcome_emission_tests {
         );
     }
 
+    /// Serve the fake relay on `listener` until `handle_prompt_result`'s
+    /// failure notice arrives, answering `/query` lookups with `lookup`.
+    async fn accept_failure_notice(
+        listener: &tokio::net::TcpListener,
+        lookup: &serde_json::Value,
+    ) -> nostr::Event {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let is_lookup = line == "POST /query HTTP/1.1\r\n";
+                if !is_lookup {
+                    assert_eq!(line, "POST /events HTTP/1.1\r\n");
+                }
+                let mut content_length = None;
+                for _ in 0..64 {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_length = Some(value.trim().parse::<usize>().unwrap());
+                    }
+                }
+                let size = content_length.expect("request Content-Length");
+                assert!(size < 65536);
+                let mut body = vec![0; size];
+                reader.read_exact(&mut body).await.unwrap();
+                let reply = if is_lookup { lookup.to_string() } else { "{}".to_string() };
+                reader
+                    .get_mut()
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                            reply.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                if !is_lookup {
+                    break serde_json::from_slice(&body).unwrap();
+                }
+            }
+        })
+        .await
+        .expect("failure notice must be posted on the first failure")
+    }
+    /// A stalled turn is dropped, not retried: its batch leaves the queue,
+    /// the user gets the rule's notice in the thread, the slot is released
+    /// as "stalled", and the stuck process is respawned.
+    #[tokio::test]
+    async fn stalled_turn_drops_batch_with_the_rule_notice() {
+        for kind in [
+            crate::stall::StallKind::Silence,
+            crate::stall::StallKind::Tool,
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let rest = relay::RestClient {
+                http: reqwest::Client::new(),
+                base_url: format!("http://{}", listener.local_addr().unwrap()),
+                keys: Keys::generate(),
+                auth_tag_json: None,
+            };
+            let channel_id = uuid::Uuid::new_v4();
+            let root = "ab".repeat(32);
+            let event = crate::edit_routing::test_support::message(Some(&root));
+            let batch = FlushBatch {
+                channel_id,
+                scope: scope::SessionScope::Conversation { channel_id },
+                events: vec![BatchEvent {
+                    edit: None,
+                    event: event.clone(),
+                    prompt_tag: "test".into(),
+                    received_at: std::time::Instant::now(),
+                }],
+                cancelled_events: vec![],
+                cancel_reason: None,
+            };
+            let outcome = PromptOutcome::Timeout(TimeoutKind::Stalled(kind));
+            assert_eq!(admission_release_reason(&outcome), "stalled");
+
+            let agent = dummy_agent(0).await;
+            let mut pool = AgentPool::from_slots(vec![None]);
+            let task_id = pool.join_set.spawn(async {}).id();
+            pool.task_map_mut().insert(
+                task_id,
+                crate::pool::TaskMeta {
+                    agent_index: 0,
+                    channel_id: None,
+                    scope: None,
+                    turn_id: "test-turn-id".to_string(),
+                    recoverable_batch: None,
+                    control_tx: None,
+                    steer_tx: None,
+                    successful_steer_deliveries: HashSet::new(),
+                },
+            );
+            let mut queue = EventQueue::new(config::DedupMode::Queue);
+            let config = test_config();
+            let mut heartbeat_in_flight = false;
+            let removed_channels = std::collections::HashSet::new();
+            let mut crash_history = vec![SlotCircuit {
+                crash_times: Vec::new(),
+                open_until: None,
+                respawn_in_flight: false,
+            }];
+            let (respawn_tx, _respawn_rx) = mpsc::channel(8);
+            let mut respawn_tasks = tokio::task::JoinSet::new();
+            let result = PromptResult {
+                agent,
+                source: PromptSource::Channel(scope::SessionScope::Conversation { channel_id }),
+                turn_id: "test-turn-id".to_string(),
+                outcome,
+                batch: Some(batch),
+            };
+            handle_prompt_result(
+                &mut pool,
+                &mut queue,
+                &config,
+                result,
+                &mut heartbeat_in_flight,
+                &removed_channels,
+                &mut crash_history,
+                &respawn_tx,
+                &mut respawn_tasks,
+                None,
+                Some(&rest),
+            );
+
+            assert_eq!(
+                queue.pending_channels(),
+                0,
+                "{kind:?}: stalled batch must not be requeued"
+            );
+            assert_eq!(queue.queued_event_count(channel_id), 0, "{kind:?}");
+            assert!(
+                pool.agents_mut()[0].is_none() && !respawn_tasks.is_empty(),
+                "{kind:?}: the stalled process must be respawned"
+            );
+            let notice = accept_failure_notice(&listener, &serde_json::json!([])).await;
+            notice.verify().unwrap();
+            assert_eq!(notice.content, kind.notice(), "{kind:?}");
+            let threading = queue::parse_thread_tags(&notice);
+            assert_eq!(threading.root_event_id, Some(root.clone()), "{kind:?}");
+            assert_eq!(threading.parent_event_id, Some(root), "{kind:?}");
+            respawn_tasks.abort_all();
+        }
+    }
+
     /// Run a model-not-found turn failure for `event` through
     /// `handle_prompt_result` and capture the real signed notice it posts.
     async fn capture_model_not_found_notice(
@@ -12802,8 +12974,6 @@ mod error_outcome_emission_tests {
         edit: Option<queue::ResolvedEdit>,
         lookup: serde_json::Value,
     ) -> (nostr::Event, relay::RestClient, uuid::Uuid) {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let rest = relay::RestClient {
             http: reqwest::Client::new(),
@@ -12908,50 +13078,7 @@ mod error_outcome_emission_tests {
         assert_eq!(errors[0].payload["error"], expected_error);
 
         // Capture the real signed notice sent by handle_prompt_result, without a live relay.
-        let notice: nostr::Event = tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                let (socket, _) = listener.accept().await.unwrap();
-                let mut reader = BufReader::new(socket);
-                let mut line = String::new();
-                reader.read_line(&mut line).await.unwrap();
-                let is_lookup = line == "POST /query HTTP/1.1\r\n";
-                if !is_lookup {
-                    assert_eq!(line, "POST /events HTTP/1.1\r\n");
-                }
-                let mut content_length = None;
-                for _ in 0..64 {
-                    line.clear();
-                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
-                    if line == "\r\n" {
-                        break;
-                    }
-                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                        content_length = Some(value.trim().parse::<usize>().unwrap());
-                    }
-                }
-                let size = content_length.expect("request Content-Length");
-                assert!(size < 65536);
-                let mut body = vec![0; size];
-                reader.read_exact(&mut body).await.unwrap();
-                let reply = if is_lookup { lookup.to_string() } else { "{}".to_string() };
-                reader
-                    .get_mut()
-                    .write_all(
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-                            reply.len()
-                        )
-                        .as_bytes(),
-                    )
-                    .await
-                    .unwrap();
-                if !is_lookup {
-                    break serde_json::from_slice(&body).unwrap();
-                }
-            }
-        })
-        .await
-        .expect("failure notice must be posted on the first failure");
+        let notice = accept_failure_notice(&listener, &lookup).await;
         (notice, rest, channel_id)
     }
 

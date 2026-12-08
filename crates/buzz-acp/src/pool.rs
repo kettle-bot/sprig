@@ -705,6 +705,31 @@ pub enum TimeoutKind {
     /// `recently_active` is true when the agent produced output within
     /// `RECENT_ACTIVITY_WINDOW` of the hard-cap firing.
     Hard { recently_active: bool },
+    /// The turn-slot stall rule fired (see [`crate::stall`]). Only produced
+    /// when an admission controller is configured.
+    Stalled(crate::stall::StallKind),
+}
+
+impl TimeoutKind {
+    /// The timeout kind a soft (cancel-and-respawn) ACP timeout error maps
+    /// to: [`AcpError::Stalled`] keeps its rule, anything else is idle.
+    fn soft(error: &AcpError) -> Self {
+        match error {
+            AcpError::Stalled(kind) => Self::Stalled(*kind),
+            _ => Self::Idle,
+        }
+    }
+}
+
+/// Outcome for an agent that exited while a soft timeout was being
+/// cancelled. A stall keeps its outcome so its batch is still dropped with
+/// the stall notice instead of being retried; an idle timeout reports the
+/// exit as before.
+fn exited_outcome(kind: TimeoutKind) -> PromptOutcome {
+    match kind {
+        TimeoutKind::Stalled(_) => PromptOutcome::Timeout(kind),
+        _ => PromptOutcome::AgentExited,
+    }
 }
 
 /// Outcome of a prompt task.
@@ -887,6 +912,9 @@ impl ChannelInfoResolver {
 }
 
 pub struct PromptContext {
+    /// Stall rule thresholds (kettle#521); `None` without an admission
+    /// controller, and then turns are bounded only by the timeouts.
+    pub stall: Option<crate::stall::StallConfig>,
     pub mcp_servers: Vec<McpServer>,
     pub initial_message: Option<String>,
     pub idle_timeout: Duration,
@@ -2468,6 +2496,9 @@ pub async fn run_prompt_task(
     // concurrent threads in the same channel's activity.
     let observer_thread_root = source.scope().and_then(SessionScope::root_event_id);
     let turn_started_at = chrono::Utc::now().to_rfc3339();
+    // Arm the turn-slot stall rule for this turn's prompts (None without an
+    // admission controller, which keeps the plain idle timeout).
+    agent.acp.set_stall_config(ctx.stall);
     agent.acp.set_observer_context(observer::context_for_turn(
         observer_channel_id,
         None,
@@ -2932,10 +2963,11 @@ pub async fn run_prompt_task(
                     );
                     return;
                 }
-                Err(AcpError::IdleTimeout(_)) => {
+                Err(e @ (AcpError::IdleTimeout(_) | AcpError::Stalled(_))) => {
+                    let kind = TimeoutKind::soft(&e);
                     tracing::warn!(
                         target: "pool::session",
-                        "initial_message idle timeout ({}s) for channel {cid} — cancelling",
+                        "initial_message {e} (idle timeout {}s) for channel {cid} — cancelling",
                         ctx.idle_timeout.as_secs()
                     );
                     match agent
@@ -2963,7 +2995,7 @@ pub async fn run_prompt_task(
                                 &turn_id,
                                 agent,
                                 source,
-                                PromptOutcome::AgentExited,
+                                exited_outcome(kind),
                                 requeue_batch_if_queue(&ctx, batch),
                             );
                             return;
@@ -2981,7 +3013,7 @@ pub async fn run_prompt_task(
                         &turn_id,
                         agent,
                         source,
-                        PromptOutcome::Timeout(TimeoutKind::Idle),
+                        PromptOutcome::Timeout(kind),
                         requeue_batch_if_queue(&ctx, batch),
                     );
                     return;
@@ -3508,10 +3540,11 @@ pub async fn run_prompt_task(
                 requeue_batch_if_queue(&ctx, batch),
             );
         }
-        Err(AcpError::IdleTimeout(_)) => {
+        Err(e @ (AcpError::IdleTimeout(_) | AcpError::Stalled(_))) => {
+            let kind = TimeoutKind::soft(&e);
             tracing::warn!(
                 target: "pool::prompt",
-                "idle timeout ({}s) — cancelling session {session_id}",
+                "{e} (idle timeout {}s) — cancelling session {session_id}",
                 ctx.idle_timeout.as_secs()
             );
             match agent
@@ -3538,7 +3571,7 @@ pub async fn run_prompt_task(
                         &turn_id,
                         agent,
                         source,
-                        PromptOutcome::Timeout(TimeoutKind::Idle),
+                        PromptOutcome::Timeout(kind),
                         requeue_batch_if_queue(&ctx, batch),
                     );
                 }
@@ -3564,7 +3597,7 @@ pub async fn run_prompt_task(
                         &turn_id,
                         agent,
                         source,
-                        PromptOutcome::AgentExited,
+                        exited_outcome(kind),
                         requeue_batch_if_queue(&ctx, batch),
                     );
                 }
@@ -3589,7 +3622,7 @@ pub async fn run_prompt_task(
                         &turn_id,
                         agent,
                         source,
-                        PromptOutcome::Timeout(TimeoutKind::Idle),
+                        PromptOutcome::Timeout(kind),
                         requeue_batch_if_queue(&ctx, batch),
                     );
                 }
@@ -7832,6 +7865,149 @@ done"#
         assert!(!next_wire.contains(&new_event_id));
     }
 
+    /// A turn armed with the stall rule that goes silent is stopped as
+    /// `Timeout(Stalled)`, both when the cancel drains and when the agent
+    /// dies during the cancel, so the batch is dropped with the stall notice
+    /// rather than retried.
+    #[tokio::test]
+    async fn silent_armed_turn_reports_a_stall() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind context server");
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = vec![0; 16 * 1024];
+                let _ = socket.read(&mut request).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]",
+                    )
+                    .await;
+            }
+        });
+
+        // Read the prompt, stay silent, then answer the cancel (or die).
+        let cases = [
+            (
+                "cancel drains",
+                r#"IFS= read -r line; IFS= read -r line
+printf '%s\n' '{"jsonrpc":"2.0","id":0,"result":{"stopReason":"cancelled"}}'
+sleep 30"#,
+            ),
+            (
+                "agent exits during cancel",
+                "IFS= read -r line; IFS= read -r line; exit 0",
+            ),
+        ];
+        for (name, script) in cases {
+            let channel_id = Uuid::new_v4();
+            let event = EventBuilder::new(Kind::Custom(9), "work")
+                .sign_with_keys(&Keys::generate())
+                .unwrap();
+            let batch = FlushBatch {
+                channel_id,
+                scope: conv(channel_id),
+                events: vec![crate::queue::BatchEvent {
+                    edit: None,
+                    event,
+                    prompt_tag: "test".into(),
+                    received_at: std::time::Instant::now(),
+                }],
+                cancelled_events: vec![],
+                cancel_reason: None,
+            };
+            let acp = AcpClient::spawn("bash", &["-c".into(), script.into()], &[], false)
+                .await
+                .expect("spawn silent ACP");
+            let mut agent = OwnedAgent {
+                index: 0,
+                acp,
+                state: SessionState::default(),
+                model_capabilities: None,
+                desired_model: None,
+                model_overridden: false,
+                desired_model_request_id: None,
+                desired_model_pending_ack: false,
+                startup_effort: None,
+                agent_name: "stall-test-agent".into(),
+                goose_system_prompt_supported: None,
+                protocol_version: 1,
+            };
+            agent
+                .state
+                .sessions
+                .insert(conv(channel_id), "live-session".into());
+            agent
+                .state
+                .deliveries
+                .insert(conv(channel_id), ChannelDeliveryState::default());
+
+            let mut ctx = make_prompt_context_no_owner();
+            ctx.stall = Some(crate::stall::StallConfig {
+                silence: Duration::from_millis(300),
+                tool: Duration::from_secs(10),
+                min_cpu: Duration::from_millis(500),
+                min_io_bytes: 65536,
+                sample_every: Duration::from_millis(100),
+                window: Duration::from_millis(400),
+            });
+            ctx.idle_timeout = Duration::from_secs(20);
+            ctx.rest_client.base_url = base_url.clone();
+            ctx.channel_info = ChannelInfoResolver::new(
+                HashMap::from([(
+                    channel_id,
+                    crate::relay::ChannelInfo {
+                        name: "test-dm".into(),
+                        channel_type: "dm".into(),
+                        description: None,
+                    },
+                )]),
+                RestClient {
+                    http: reqwest::Client::new(),
+                    base_url: base_url.clone(),
+                    keys: ctx.agent_keys.clone(),
+                    auth_tag_json: None,
+                },
+            );
+            let (result_tx, mut result_rx) = mpsc::unbounded_channel();
+            let started = std::time::Instant::now();
+            run_prompt_task(
+                agent,
+                Some(batch),
+                None,
+                Arc::new(ctx),
+                result_tx,
+                None,
+                "stall-turn".into(),
+            )
+            .await;
+            let result = result_rx.recv().await.expect("prompt result");
+            assert!(
+                matches!(
+                    result.outcome,
+                    PromptOutcome::Timeout(TimeoutKind::Stalled(crate::stall::StallKind::Silence))
+                ),
+                "{name}: expected a rule-A stall, got {}",
+                match &result.outcome {
+                    PromptOutcome::Timeout(kind) => format!("Timeout({kind:?})"),
+                    PromptOutcome::AgentExited => "AgentExited".into(),
+                    PromptOutcome::Error(e) => format!("Error({e})"),
+                    _ => "another outcome".into(),
+                }
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "{name}: the stall must fire long before the idle timeout"
+            );
+            let mut agent = result.agent;
+            agent.acp.shutdown().await;
+        }
+        server.abort();
+    }
+
     #[tokio::test]
     async fn late_successful_steer_ack_excludes_event_from_next_channel_wire_prompt() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -9259,6 +9435,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
             PromptOutcome::AgentExited => "AgentExited",
             PromptOutcome::Timeout(TimeoutKind::Idle) => "Timeout(Idle)",
             PromptOutcome::Timeout(TimeoutKind::Hard { .. }) => "Timeout(Hard)",
+            PromptOutcome::Timeout(TimeoutKind::Stalled(_)) => "Timeout(Stalled)",
             PromptOutcome::CancelDrainTimeout(_) => "CancelDrainTimeout",
             PromptOutcome::Error(_) => "Error",
             PromptOutcome::ProjectContextIndeterminate(_) => "ProjectContextIndeterminate",
@@ -10458,6 +10635,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
     ) -> PromptContext {
         use crate::relay::RestClient;
         PromptContext {
+            stall: None,
             mcp_servers: vec![],
             initial_message: None,
             idle_timeout: Duration::from_secs(60),

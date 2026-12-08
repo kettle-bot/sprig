@@ -560,6 +560,29 @@ pub struct CliArgs {
     /// is unchanged.
     #[arg(long, env = "BUZZ_ACP_ADMISSION_SOCKET")]
     pub admission_socket: Option<std::path::PathBuf>,
+
+    /// Stall rule A (admission only): stop a turn after this many seconds
+    /// with no ACP frame and no tool open.
+    #[arg(long, env = "BUZZ_ACP_STALL_SILENCE_SECS", default_value_t = 300)]
+    pub stall_silence_secs: u64,
+
+    /// Stall rule B (admission only): stop a turn after this many seconds
+    /// with a tool open and no progress.
+    #[arg(long, env = "BUZZ_ACP_STALL_TOOL_SECS", default_value_t = 900)]
+    pub stall_tool_secs: u64,
+
+    /// Process-tree CPU (ms) within 120 s that counts as tool progress.
+    #[arg(long, env = "BUZZ_ACP_STALL_TOOL_MIN_CPU_MS", default_value_t = 500)]
+    pub stall_tool_min_cpu_ms: u64,
+
+    /// Process-tree I/O (bytes read plus written) within 120 s that counts as
+    /// tool progress.
+    #[arg(
+        long,
+        env = "BUZZ_ACP_STALL_TOOL_MIN_IO_BYTES",
+        default_value_t = 65536
+    )]
+    pub stall_tool_min_io_bytes: u64,
 }
 
 /// Merged NIP-01 subscription filter for a single channel.
@@ -657,6 +680,8 @@ pub struct Config {
     /// External admission controller socket (`--admission-socket` /
     /// `BUZZ_ACP_ADMISSION_SOCKET`). None: no admission control.
     pub admission_socket: Option<std::path::PathBuf>,
+    /// The stall rule's thresholds; set only with an admission controller.
+    pub stall: Option<crate::stall::StallConfig>,
     /// Optional unix-seconds replay floor for the startup watermark
     /// (`--replay-floor` / `BUZZ_ACP_REPLAY_FLOOR`), set by a publish-first
     /// mention send so the first REQ replays past the already-published
@@ -1204,6 +1229,15 @@ impl Config {
 
         validate_multiple_event_handling(args.multiple_event_handling, args.dedup)?;
 
+        let admission_socket = args.admission_socket.filter(|p| !p.as_os_str().is_empty());
+        if admission_socket.is_some() && (args.stall_silence_secs == 0 || args.stall_tool_secs == 0)
+        {
+            return Err(ConfigError::ConfigFile(
+                "BUZZ_ACP_STALL_SILENCE_SECS and BUZZ_ACP_STALL_TOOL_SECS must be at least 1"
+                    .into(),
+            ));
+        }
+
         let config = Config {
             keys,
             relay_url: args.relay_url,
@@ -1258,7 +1292,17 @@ impl Config {
             exit_after_inactivity_secs: args.exit_after_inactivity,
             lazy_pool: args.lazy_pool,
             idle_pool_sleep_secs: args.idle_pool_sleep,
-            admission_socket: args.admission_socket.filter(|p| !p.as_os_str().is_empty()),
+            stall: admission_socket
+                .as_ref()
+                .map(|_| crate::stall::StallConfig {
+                    silence: std::time::Duration::from_secs(args.stall_silence_secs),
+                    tool: std::time::Duration::from_secs(args.stall_tool_secs),
+                    min_cpu: std::time::Duration::from_millis(args.stall_tool_min_cpu_ms),
+                    min_io_bytes: args.stall_tool_min_io_bytes,
+                    sample_every: crate::stall::SAMPLE_EVERY,
+                    window: crate::stall::PROGRESS_WINDOW,
+                }),
+            admission_socket,
             replay_floor_unix: args.replay_floor,
             agent_owner: args.agent_owner.map(|s| s.trim().to_ascii_lowercase()),
             no_base_prompt: args.no_base_prompt,
@@ -1666,6 +1710,7 @@ mod tests {
             lazy_pool: false,
             idle_pool_sleep_secs: 0,
             admission_socket: None,
+            stall: None,
             replay_floor_unix: None,
             agent_owner: None,
             no_base_prompt: false,
@@ -3096,6 +3141,57 @@ channels = "ALL"
     // A minimal valid private key for test use (secp256k1 scalar = 1).
     const TEST_PRIVATE_KEY: &str =
         "0000000000000000000000000000000000000000000000000000000000000001";
+
+    #[test]
+    fn stall_rule_is_active_only_with_an_admission_socket() {
+        let plain = CliArgs::parse_from(["buzz-acp", "--private-key", TEST_PRIVATE_KEY]);
+        assert_eq!(Config::from_args(plain).unwrap().stall, None);
+
+        let socket = ["--admission-socket", "/run/kettle/slots/slots.sock"];
+        let defaults = CliArgs::parse_from(
+            ["buzz-acp", "--private-key", TEST_PRIVATE_KEY]
+                .into_iter()
+                .chain(socket),
+        );
+        assert_eq!(
+            Config::from_args(defaults).unwrap().stall,
+            Some(crate::stall::StallConfig {
+                silence: std::time::Duration::from_secs(300),
+                tool: std::time::Duration::from_secs(900),
+                min_cpu: std::time::Duration::from_millis(500),
+                min_io_bytes: 65536,
+                sample_every: std::time::Duration::from_secs(30),
+                window: std::time::Duration::from_secs(120),
+            })
+        );
+
+        let tuned = CliArgs::parse_from(
+            [
+                "buzz-acp",
+                "--private-key",
+                TEST_PRIVATE_KEY,
+                "--stall-silence-secs",
+                "420",
+            ]
+            .into_iter()
+            .chain(socket),
+        );
+        let stall = Config::from_args(tuned).unwrap().stall.unwrap();
+        assert_eq!(stall.silence, std::time::Duration::from_secs(420));
+
+        let zero = CliArgs::parse_from(
+            [
+                "buzz-acp",
+                "--private-key",
+                TEST_PRIVATE_KEY,
+                "--stall-tool-secs",
+                "0",
+            ]
+            .into_iter()
+            .chain(socket),
+        );
+        assert!(Config::from_args(zero).is_err());
+    }
 
     #[test]
     fn strict_allowlist_is_opt_in_and_requires_allowlist_mode() {

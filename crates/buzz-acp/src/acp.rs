@@ -101,6 +101,11 @@ pub enum AcpError {
     #[error("Hard turn timeout exceeded (silence {silence:?})")]
     HardTimeout { silence: std::time::Duration },
 
+    /// The stall rule stopped the turn (kettle#521; only with an admission
+    /// controller).
+    #[error("Turn stalled ({0:?})")]
+    Stalled(crate::stall::StallKind),
+
     #[error("Agent did not stop within {0:?} after cancellation")]
     CancelDrainTimeout(std::time::Duration),
 
@@ -175,6 +180,11 @@ pub struct AcpClient {
     /// Inherited by `cancel_with_cleanup` so the drain loop shares the same budget
     /// rather than starting a fresh timer (prevents double-jeopardy).
     current_hard_deadline: Option<tokio::time::Instant>,
+    /// Stall rule for this client's prompts (set per turn by the pool).
+    stall_config: Option<crate::stall::StallConfig>,
+    /// The stall rule armed for the prompt being read; taken by the read
+    /// loop, so cancel drains never run it.
+    prompt_stall: Option<crate::stall::StallConfig>,
     /// Optional local observer feed used by the desktop app.
     observer: Option<ObserverHandle>,
     /// Pool slot index for this agent process.
@@ -633,6 +643,8 @@ impl AcpClient {
             permission_responded: false,
             last_prompt_id: None,
             current_hard_deadline: None,
+            stall_config: None,
+            prompt_stall: None,
             observer: None,
             observer_agent_index: None,
             observer_context: ObserverContext::default(),
@@ -875,6 +887,7 @@ impl AcpClient {
         let params = build_prompt_params(session_id, prompt_blocks);
         let hard_deadline = tokio::time::Instant::now() + max_duration;
         self.current_hard_deadline = Some(hard_deadline);
+        self.prompt_stall = self.stall_config;
 
         // Mark the usage tracker as in-flight for this turn BEFORE sending the
         // prompt so that any setup notifications recorded earlier are not
@@ -897,6 +910,7 @@ impl AcpClient {
         if let Err(e) = self.write_ndjson(&msg).await {
             self.last_prompt_id = None;
             self.current_hard_deadline = None;
+            self.prompt_stall = None;
             return Err(e);
         }
 
@@ -917,7 +931,7 @@ impl AcpClient {
                 self.last_prompt_id = None;
                 self.current_hard_deadline = None;
             }
-            Err(AcpError::IdleTimeout(_) | AcpError::HardTimeout { .. }) => {
+            Err(AcpError::IdleTimeout(_) | AcpError::HardTimeout { .. } | AcpError::Stalled(_)) => {
                 // Leave last_prompt_id and current_hard_deadline set —
                 // caller will invoke cancel_with_cleanup.
             }
@@ -942,6 +956,12 @@ impl AcpClient {
             "sessionId": session_id,
         });
         self.send_notification("session/cancel", params).await
+    }
+
+    /// Arm (or, with `None`, disarm) the stall rule for this client's later
+    /// prompts.
+    pub fn set_stall_config(&mut self, cfg: Option<crate::stall::StallConfig>) {
+        self.stall_config = cfg;
     }
 
     /// Returns `true` if a `session/prompt` request is currently in flight.
@@ -1434,6 +1454,10 @@ impl AcpClient {
         let mut idle_deadline = now + idle_timeout;
         let mut hard_deadline = hard_deadline;
         let mut last_activity_at = now;
+        let mut stall = self
+            .prompt_stall
+            .take()
+            .map(|cfg| crate::stall::StallWatch::new(cfg, now));
 
         loop {
             // Determine which deadline fires first BEFORE sleeping — this is
@@ -1469,6 +1493,8 @@ impl AcpClient {
                     return Err(AcpError::HardTimeout { silence });
                 }
             }
+
+            let stall_wake = stall.as_ref().map(crate::stall::StallWatch::next_wake);
 
             // LinesCodec::new_with_max_length enforces MAX_LINE_SIZE at the
             // read level — the buffer never grows beyond the limit.
@@ -1573,6 +1599,28 @@ impl AcpClient {
                     // response or the steer response next.
                     None
                 }
+                // Stall rule: sample this child's process tree and check the
+                // rules when due. Progress also renews the idle deadline, so
+                // a silent but busy build isn't killed by the idle timeout.
+                _ = tokio::time::sleep_until(stall_wake.unwrap_or(next_deadline)), if stall_wake.is_some() => {
+                    let now = Instant::now();
+                    if let Some(watch) = stall.as_mut() {
+                        if watch.sample_due(now) {
+                            let sample = self.child.id().and_then(crate::stall::sample_tree);
+                            if watch.on_sample(now, sample) {
+                                idle_deadline = now + idle_timeout;
+                            }
+                        }
+                        if let Some(kind) = watch.check(now) {
+                            if let Some((_, _, ack_tx)) = pending_steer.take() {
+                                let _ = ack_tx.send(crate::pool::SteerAck::PromptCompletedNeutral);
+                            }
+                            tracing::warn!(?kind, "turn stalled — stopping it");
+                            return Err(AcpError::Stalled(kind));
+                        }
+                    }
+                    None
+                }
                 _ = tokio::time::sleep_until(next_deadline) => {
                     // The pre-select check at the top of the next iteration
                     // would catch this anyway, but firing the deadline arm
@@ -1651,6 +1699,12 @@ impl AcpClient {
                     let activity_now = Instant::now();
                     idle_deadline = activity_now + idle_timeout;
                     last_activity_at = activity_now;
+                    if let Some(watch) = stall.as_mut() {
+                        watch.on_frame(activity_now);
+                        if msg.get("method").and_then(|m| m.as_str()) == Some("session/update") {
+                            watch.on_update(&msg);
+                        }
+                    }
 
                     // Steer response routing must come BEFORE the prompt
                     // response check: a steer response is a regular
@@ -3326,6 +3380,155 @@ mod tests {
         assert!(
             matches!(result, Err(AcpError::IdleTimeout(_))),
             "expected IdleTimeout, got {result:?}"
+        );
+    }
+
+    /// A stall config with millisecond thresholds for real-time tests.
+    fn stall_cfg(silence_ms: u64, tool_ms: u64) -> crate::stall::StallConfig {
+        crate::stall::StallConfig {
+            silence: std::time::Duration::from_millis(silence_ms),
+            tool: std::time::Duration::from_millis(tool_ms),
+            min_cpu: std::time::Duration::from_millis(50),
+            min_io_bytes: 1 << 30,
+            sample_every: std::time::Duration::from_millis(100),
+            window: std::time::Duration::from_millis(400),
+        }
+    }
+
+    /// Run one armed prompt read against `script` and time it.
+    async fn read_with_stall(
+        script: &str,
+        stall: Option<crate::stall::StallConfig>,
+        idle: std::time::Duration,
+        max_dur: std::time::Duration,
+    ) -> (Result<serde_json::Value, AcpError>, std::time::Duration) {
+        let mut client = spawn_script(script).await;
+        client.set_stall_config(stall);
+        client.prompt_stall = client.stall_config;
+        let started = std::time::Instant::now();
+        let result = client
+            .read_until_response_with_idle_timeout(
+                "test",
+                999,
+                idle,
+                tokio::time::Instant::now() + max_dur,
+                max_dur,
+            )
+            .await;
+        (result, started.elapsed())
+    }
+
+    const OPEN_TOOL: &str = r#"echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"test","update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"build","status":"in_progress"}}}'"#;
+
+    #[tokio::test]
+    async fn stall_rule_a_stops_a_silent_model_before_the_idle_timeout() {
+        let (result, elapsed) = read_with_stall(
+            "sleep 30",
+            Some(stall_cfg(300, 10_000)),
+            std::time::Duration::from_secs(20),
+            std::time::Duration::from_secs(25),
+        )
+        .await;
+        assert!(
+            matches!(
+                result,
+                Err(AcpError::Stalled(crate::stall::StallKind::Silence))
+            ),
+            "expected rule A, got {result:?}"
+        );
+        assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn frames_hold_off_stall_rule_a() {
+        let frame = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"test","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"."}}}}"#;
+        let (result, elapsed) = read_with_stall(
+            &format!("for i in $(seq 12); do echo '{frame}'; sleep 0.1; done; sleep 30"),
+            Some(stall_cfg(400, 10_000)),
+            std::time::Duration::from_secs(20),
+            std::time::Duration::from_secs(25),
+        )
+        .await;
+        assert!(
+            matches!(
+                result,
+                Err(AcpError::Stalled(crate::stall::StallKind::Silence))
+            ),
+            "expected rule A, got {result:?}"
+        );
+        assert!(
+            elapsed >= std::time::Duration::from_millis(1_200),
+            "{elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_stall_config_only_the_idle_timeout_fires() {
+        let (result, _) = read_with_stall(
+            "sleep 30",
+            None,
+            std::time::Duration::from_millis(600),
+            std::time::Duration::from_secs(25),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(AcpError::IdleTimeout(_))),
+            "expected IdleTimeout, got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stall_rule_b_stops_an_idle_open_tool_despite_a_busy_sibling() {
+        // A busy process outside this worker's tree must not count.
+        let mut sibling = tokio::process::Command::new("sh")
+            .args(["-c", "while :; do :; done"])
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn sibling");
+        let (result, elapsed) = read_with_stall(
+            &format!("{OPEN_TOOL}; sleep 30"),
+            Some(stall_cfg(200, 1_500)),
+            std::time::Duration::from_secs(20),
+            std::time::Duration::from_secs(25),
+        )
+        .await;
+        let _ = sibling.kill().await;
+        assert!(
+            matches!(
+                result,
+                Err(AcpError::Stalled(crate::stall::StallKind::Tool))
+            ),
+            "expected rule B, got {result:?}"
+        );
+        // Rule A (200 ms) must not fire while the tool is open.
+        assert!(
+            elapsed >= std::time::Duration::from_millis(1_400),
+            "{elapsed:?}"
+        );
+        assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
+    }
+
+    /// A tool turn whose own tree burns CPU outlives both the stall rule
+    /// and the idle timeout, and is still bounded by the hard cap.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_cpu_busy_tool_outlives_the_idle_timeout_until_the_hard_cap() {
+        let (result, elapsed) = read_with_stall(
+            // The CPU burns in a child of the ACP process (`& wait` stops
+            // bash from exec-ing it in place): the whole tree counts.
+            &format!("{OPEN_TOOL}; sh -c 'while :; do :; done' & wait"),
+            Some(stall_cfg(200, 800)),
+            std::time::Duration::from_millis(1_000),
+            std::time::Duration::from_millis(3_000),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(AcpError::HardTimeout { .. })),
+            "expected the hard cap, got {result:?}"
+        );
+        assert!(
+            elapsed >= std::time::Duration::from_millis(2_900),
+            "{elapsed:?}"
         );
     }
 

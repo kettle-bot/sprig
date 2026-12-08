@@ -1122,6 +1122,28 @@ impl AcpClient {
         }
     }
 
+    /// Cancel a turn within one absolute deadline, `grace` from now, that
+    /// covers the permission reply and cancel writes as well as the drain.
+    /// A child that stops reading stdin can otherwise block a write past the
+    /// grace. Expiry maps to [`AcpError::CancelDrainTimeout`]; a write may be
+    /// left half done, so the caller must stop the process.
+    pub async fn cancel_within(
+        &mut self,
+        session_id: &str,
+        grace: std::time::Duration,
+    ) -> Result<StopReason, AcpError> {
+        tokio::time::timeout(grace, self.cancel_with_cleanup_grace(session_id, grace))
+            .await
+            .unwrap_or(Err(AcpError::CancelDrainTimeout(grace)))
+    }
+
+    /// Test seam: mark a prompt as in flight so a cancel can run.
+    #[cfg(test)]
+    pub(crate) fn mark_prompt_in_flight_for_test(&mut self) {
+        self.last_prompt_id = Some(self.next_id);
+        self.next_id += 1;
+    }
+
     async fn cancel_with_cleanup_until(
         &mut self,
         session_id: &str,

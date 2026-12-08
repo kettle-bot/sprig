@@ -757,8 +757,9 @@ pub fn reap_acp(
 }
 
 /// Cancel a soft-timed-out turn. A stall gets only [`CONTROL_CANCEL_GRACE`]
-/// from the moment it fired: an agent that ignores the cancel but keeps
-/// streaming must not hold its slot until the hard cap.
+/// from the moment it fired, writes included: an agent that ignores the
+/// cancel, keeps streaming, or stops reading stdin must not hold its slot
+/// past it.
 async fn cancel_soft_timeout(
     acp: &mut AcpClient,
     ctx: &PromptContext,
@@ -766,10 +767,7 @@ async fn cancel_soft_timeout(
     kind: TimeoutKind,
 ) -> Result<StopReason, AcpError> {
     match kind {
-        TimeoutKind::Stalled { .. } => {
-            acp.cancel_with_cleanup_grace(session_id, CONTROL_CANCEL_GRACE)
-                .await
-        }
+        TimeoutKind::Stalled { .. } => acp.cancel_within(session_id, CONTROL_CANCEL_GRACE).await,
         _ => acp.cancel_with_cleanup(session_id, ctx.idle_timeout).await,
     }
 }
@@ -8052,6 +8050,69 @@ done"#
             PromptOutcome::Error(e) => format!("Error({e})"),
             _ => "another outcome".into(),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    static REAP_STARTED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+    #[cfg(target_os = "linux")]
+    fn reap_recording_start(
+        acp: &mut AcpClient,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
+        *REAP_STARTED.lock().unwrap() = Some(std::time::Instant::now());
+        Box::pin(acp.shutdown())
+    }
+
+    /// A stalled agent that stops reading stdin blocks the cancel write; the
+    /// grace still bounds the whole cancel, and the reap starts when it ends.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_blocked_stall_cancel_write_is_reaped_at_the_grace() {
+        // The child never reads stdin and a child of its own fills the pipe
+        // (via /proc), so the harness's cancel write blocks.
+        let mut acp = AcpClient::spawn(
+            "bash",
+            &[
+                "-c".into(),
+                "cat /dev/zero > /proc/$$/fd/0 & sleep 30".into(),
+            ],
+            &[],
+            false,
+        )
+        .await
+        .expect("spawn non-reading ACP");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        acp.mark_prompt_in_flight_for_test();
+        let mut ctx = make_prompt_context_no_owner();
+        ctx.reap = reap_recording_start;
+        let stalled = TimeoutKind::Stalled {
+            kind: crate::stall::StallKind::Silence,
+            stopped: false,
+        };
+        let started = std::time::Instant::now();
+        let cancel = cancel_soft_timeout(&mut acp, &ctx, "live-session", stalled).await;
+        assert!(
+            matches!(cancel, Err(AcpError::CancelDrainTimeout(_))),
+            "{cancel:?}"
+        );
+        let kind = confirm_stall_stop(stalled, &cancel, &mut acp, &ctx).await;
+        let reap_at = REAP_STARTED
+            .lock()
+            .unwrap()
+            .expect("reap started")
+            .duration_since(started);
+        assert!(
+            reap_at >= CONTROL_CANCEL_GRACE
+                && reap_at < CONTROL_CANCEL_GRACE + Duration::from_secs(1),
+            "reap began at {reap_at:?}"
+        );
+        assert_eq!(
+            kind,
+            TimeoutKind::Stalled {
+                kind: crate::stall::StallKind::Silence,
+                stopped: true,
+            }
+        );
     }
 
     /// A turn armed with the stall rule that goes silent is stopped as

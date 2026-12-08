@@ -4829,7 +4829,7 @@ async fn run_harness(
     // 30 s is generous for in-flight prompts to be cancelled; using
     // max_turn_duration here would cause Ctrl+C to hang for up to an hour.
     let grace = Duration::from_secs(30);
-    drain_in_flight_on_shutdown(&mut pool, admission.as_mut(), grace).await;
+    drain_in_flight_on_shutdown(&mut pool, admission.as_mut(), grace, reap_worker).await;
     // Turns that panicked or were aborted keep their leases: nothing
     // confirmed their worker stopped, so the controller fences them. Wait
     // briefly for the releases above to be acknowledged.
@@ -5712,12 +5712,27 @@ fn failure_notice_thread_tags(
 /// dead-letter path so neither duplicates the tokio::spawn block. An edit
 /// whose original was not resolved at admission gets one more lookup here, so
 /// a transient fetch failure does not detach the notice from its thread.
+/// Stops a returned worker; true only when its exit was confirmed.
+type ReapWorker =
+    for<'a> fn(
+        &'a mut pool::OwnedAgent,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>;
+
+fn reap_worker(
+    agent: &mut pool::OwnedAgent,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
+    Box::pin(agent.acp.shutdown())
+}
+
 /// Shutdown: wait up to `grace` for in-flight prompts, reaping each returned
-/// worker and only then releasing its admission lease; abort what remains.
+/// worker and releasing its admission lease only when `reap` confirms the
+/// worker exited; abort what remains. Unconfirmed stops keep their lease
+/// for the controller to fence.
 async fn drain_in_flight_on_shutdown(
     pool: &mut AgentPool,
     mut admission: Option<&mut admission::Admission>,
     grace: Duration,
+    reap: ReapWorker,
 ) {
     // Best-effort drain of both join_set and result_rx during the grace period.
     // Tasks that finish normally send their OwnedAgent through result_rx — we
@@ -5738,11 +5753,13 @@ async fn drain_in_flight_on_shutdown(
                 maybe_result = rx_ref.recv() => {
                     if let Some(mut pr) = maybe_result {
                         let idx = pr.agent.index;
-                        pr.agent.acp.shutdown().await;
-                        tracing::debug!(agent = idx, "reaped checked-out agent on shutdown");
-                        // The worker is stopped: only now is its slot free.
-                        if let Some(adm) = admission.as_deref_mut() {
-                            adm.finished(&pr.turn_id, "cancelled");
+                        let stopped = reap(&mut pr.agent).await;
+                        tracing::debug!(agent = idx, stopped, "reaped checked-out agent on shutdown");
+                        // Only a confirmed stop frees the slot.
+                        if stopped {
+                            if let Some(adm) = admission.as_deref_mut() {
+                                adm.finished(&pr.turn_id, "cancelled");
+                            }
                         }
                     }
                     // If None, channel closed — tasks are done.
@@ -5759,10 +5776,16 @@ async fn drain_in_flight_on_shutdown(
     // before tasks were aborted.
     while let Ok(mut pr) = pool.result_rx_try_recv() {
         let idx = pr.agent.index;
-        pr.agent.acp.shutdown().await;
-        tracing::debug!(agent = idx, "reaped late-arriving agent on shutdown");
-        if let Some(adm) = admission.as_deref_mut() {
-            adm.finished(&pr.turn_id, "cancelled");
+        let stopped = reap(&mut pr.agent).await;
+        tracing::debug!(
+            agent = idx,
+            stopped,
+            "reaped late-arriving agent on shutdown"
+        );
+        if stopped {
+            if let Some(adm) = admission.as_deref_mut() {
+                adm.finished(&pr.turn_id, "cancelled");
+            }
         }
     }
 }
@@ -13565,7 +13588,13 @@ mod admission_dispatch_tests {
             "nothing released before the worker stops"
         );
         let started = tokio::time::Instant::now();
-        drain_in_flight_on_shutdown(&mut pool, Some(&mut adm), Duration::from_secs(10)).await;
+        drain_in_flight_on_shutdown(
+            &mut pool,
+            Some(&mut adm),
+            Duration::from_secs(10),
+            reap_worker,
+        )
+        .await;
         assert!(started.elapsed() >= delay);
         let line: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
         assert_eq!(
@@ -13574,12 +13603,71 @@ mod admission_dispatch_tests {
         );
     }
 
+    fn reap_unconfirmed(
+        agent: &mut pool::OwnedAgent,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
+        Box::pin(async move {
+            // Stop it for real (no leaked test process), but report the
+            // outcome a timed-out or failed wait gives.
+            let _ = agent.acp.shutdown().await;
+            false
+        })
+    }
+
+    #[tokio::test]
+    async fn shutdown_keeps_the_lease_when_the_returned_worker_is_not_confirmed_stopped() {
+        // Both drain paths: the result arrives while the task runs (select
+        // arm) and after the join set drained (late drain).
+        for delay in [Duration::from_millis(200), Duration::ZERO] {
+            let (mut adm, mut rx, _id) = running_lease("turn-1");
+            let mut pool = AgentPool::from_slots(vec![]);
+            let result_tx = pool.result_tx();
+            let agent = inert_agent(0).await;
+            pool.join_set.spawn(async move {
+                tokio::time::sleep(delay).await;
+                let _ = result_tx.send(PromptResult {
+                    agent,
+                    source: pool::PromptSource::Heartbeat,
+                    turn_id: "turn-1".into(),
+                    outcome: PromptOutcome::Cancelled,
+                    batch: None,
+                });
+                // Stay in the join set a moment so the select arm sees it.
+                tokio::time::sleep(delay).await;
+            });
+            drain_in_flight_on_shutdown(
+                &mut pool,
+                Some(&mut adm),
+                Duration::from_secs(10),
+                reap_unconfirmed,
+            )
+            .await;
+            assert!(
+                rx.try_recv().is_err(),
+                "unconfirmed stop: lease left for hostd ({delay:?})"
+            );
+            assert!(!adm.has_outstanding_releases());
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_shutdown_confirms_a_child_that_exits() {
+        let mut agent = inert_agent(0).await;
+        assert!(agent.acp.shutdown().await);
+    }
+
     #[tokio::test]
     async fn shutdown_keeps_the_lease_of_a_worker_it_had_to_abort() {
         let (mut adm, mut rx, _id) = running_lease("turn-1");
         let mut pool = AgentPool::from_slots(vec![]);
         pool.join_set.spawn(std::future::pending::<()>());
-        drain_in_flight_on_shutdown(&mut pool, Some(&mut adm), Duration::from_millis(100)).await;
+        drain_in_flight_on_shutdown(
+            &mut pool,
+            Some(&mut adm),
+            Duration::from_millis(100),
+            reap_worker,
+        )
+        .await;
         assert!(
             rx.try_recv().is_err(),
             "an unconfirmed stop is left for the controller to fence"

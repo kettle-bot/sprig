@@ -67,9 +67,10 @@ const MAX_LINE: usize = 64 * 1024;
 /// The controller's cap on lease ids per heartbeat or attach (hostd drops a
 /// connection that sends more).
 const MAX_LEASES_PER_REQUEST: usize = 16;
-/// Releases kept for replay until the controller acknowledges them. Far
-/// above anything two workers produce between reconnects; the bound only
-/// stops a controller that never answers from growing this forever.
+/// Unacknowledged releases at which no new lease is asked for. Releases are
+/// never dropped (the controller would keep counting the lease); this only
+/// stops new leases while a controller isn't answering, so the backlog
+/// stays bounded by this plus the leases already asked for.
 const MAX_OUTSTANDING_RELEASES: usize = 1024;
 
 pub const HOURGLASS: &str = "⏳";
@@ -292,6 +293,9 @@ struct Waiting {
     status: Status,
     /// The controller has seen this lease (it answered queued or granted).
     acked: bool,
+    /// An acquire for this lease was written. A lease never asked for needs
+    /// no release.
+    asked: bool,
     /// The grant was confirmed on the current connection (granted,
     /// heartbeat_ok or attached). Cleared on disconnect: a grant from an
     /// earlier connection may be gone, so it is not dispatched until attach
@@ -387,14 +391,43 @@ impl Admission {
         if self.releases.iter().any(|(r, _)| *r == id) {
             return;
         }
-        if self.releases.len() >= MAX_OUTSTANDING_RELEASES {
-            let (dropped, _) = self.releases.remove(0);
-            tracing::warn!(
-                lease = dropped,
-                "admission: too many unacknowledged releases; dropping the oldest"
-            );
-        }
         self.releases.push((id, reason.to_string()));
+    }
+
+    /// Give back a waiting lease, unless it was never asked for.
+    fn release_waiting_lease(&mut self, w: Waiting, reason: &str) {
+        self.owners.remove(&w.id);
+        if w.asked {
+            // Released even if unanswered: an acquire may be in flight.
+            self.release(w.id, reason);
+        }
+    }
+
+    /// Ask for every waiting lease not yet asked for, while connected and the
+    /// release backlog is under [`MAX_OUTSTANDING_RELEASES`].
+    fn ask_unasked(&mut self) {
+        if !self.connected {
+            return;
+        }
+        if self.releases.len() >= MAX_OUTSTANDING_RELEASES {
+            tracing::warn!(
+                outstanding = self.releases.len(),
+                "admission: releases unacknowledged; holding new leases"
+            );
+            return;
+        }
+        let ids: Vec<String> = self
+            .waiting
+            .values_mut()
+            .filter(|w| !w.asked)
+            .map(|w| {
+                w.asked = true;
+                w.id.clone()
+            })
+            .collect();
+        for id in ids {
+            self.acquire(&id);
+        }
     }
 
     /// True while a release waits for the controller's acknowledgement.
@@ -452,6 +485,7 @@ impl Admission {
             channel_id: batch.channel_id,
             status: Status::Pending,
             acked: false,
+            asked: false,
             confirmed: false,
             position: None,
             since: now,
@@ -476,10 +510,9 @@ impl Admission {
         self.owners
             .insert(id.clone(), Owner::Waiting(scope.clone()));
         self.waiting.insert(scope.clone(), w);
-        if self.connected {
-            self.acquire(&id);
-        } else {
-            // Queued locally until the controller is back.
+        self.ask_unasked();
+        if !self.waiting.get(scope).is_some_and(|w| w.asked) {
+            // Queued locally until the controller is back (or answers).
             self.mark_waiting(scope);
         }
         Gate::Hold
@@ -541,8 +574,7 @@ impl Admission {
             let Some(w) = self.waiting.remove(&scope) else {
                 continue;
             };
-            self.owners.remove(&w.id);
-            self.release(w.id, "cancelled");
+            self.release_waiting_lease(w, "cancelled");
         }
     }
 
@@ -557,8 +589,7 @@ impl Admission {
         for scope in scopes {
             self.clear_waiting(&scope, None);
             if let Some(w) = self.waiting.remove(&scope) {
-                self.owners.remove(&w.id);
-                self.release(w.id, reason);
+                self.release_waiting_lease(w, reason);
             }
         }
     }
@@ -626,9 +657,7 @@ impl Admission {
             let Some(w) = self.waiting.remove(&s) else {
                 continue;
             };
-            self.owners.remove(&w.id);
-            // Released even if unanswered: an acquire may be in flight.
-            self.release(w.id, "cancelled");
+            self.release_waiting_lease(w, "cancelled");
         }
     }
 
@@ -656,15 +685,17 @@ impl Admission {
                     .chain(self.running.values().map(|r| r.id.clone()))
                     .collect();
                 self.send_leases("attach", &known);
-                let fresh: Vec<String> = self
+                // Asked before but never answered: the answer may be lost.
+                let retry: Vec<String> = self
                     .waiting
                     .values()
-                    .filter(|w| !w.acked && w.status == Status::Pending)
+                    .filter(|w| w.asked && !w.acked && w.status == Status::Pending)
                     .map(|w| w.id.clone())
                     .collect();
-                for id in fresh {
+                for id in retry {
                     self.acquire(&id);
                 }
+                self.ask_unasked();
                 false
             }
             Io::Disconnected => {
@@ -733,6 +764,7 @@ impl Admission {
             }
             "released" => {
                 self.releases.retain(|(id, _)| *id != lease);
+                self.ask_unasked();
                 false
             }
             "error" => {
@@ -1601,6 +1633,76 @@ mod tests {
         assert!(!r.adm.on_io(Io::Disconnected, r.at(4)));
         assert!(!r.adm.on_io(Io::Connected, r.at(5)));
         assert!(r.sent().is_empty(), "acknowledged: never sent again");
+    }
+
+    #[test]
+    fn the_release_backlog_never_drops_an_obligation() {
+        let mut r = Rig::new(true);
+        let held = conversation();
+        let held_id = r.run(&batch(&held, vec![event("held", None)]), "turn-held");
+
+        // Many acknowledged waiting leases, each in its own channel.
+        let mut waiting = Vec::new();
+        for _ in 0..MAX_OUTSTANDING_RELEASES + 5 {
+            let scope = conversation();
+            let id = r.acquire(&batch(&scope, vec![event("w", None)]));
+            assert!(!r.reply(
+                serde_json::json!({"op":"queued","lease":id,"position":0}),
+                0
+            ));
+            waiting.push((scope, id));
+        }
+        r.adm.take_effects();
+
+        // The held turn finishes during a disconnect, then every waiting
+        // scope is cancelled: the backlog crosses the bound.
+        assert!(!r.adm.on_io(Io::Disconnected, r.at(1)));
+        r.adm.finished("turn-held", "done");
+        for (scope, _) in &waiting {
+            r.adm.channel_dropped(scope.channel_id());
+        }
+        // A lease never asked for (created while disconnected) needs none.
+        let unasked = conversation();
+        assert_eq!(
+            r.adm
+                .gate(&batch(&unasked, vec![event("u", None)]), r.at(1)),
+            Gate::Hold
+        );
+        r.adm.channel_dropped(unasked.channel_id());
+        r.adm.take_effects();
+
+        assert!(!r.adm.on_io(Io::Connected, r.at(2)));
+        let sent = r.sent();
+        assert_eq!(
+            sent.len(),
+            MAX_OUTSTANDING_RELEASES + 6,
+            "every obligation replayed, nothing else"
+        );
+        assert_eq!(
+            sent[0],
+            release(&held_id, "done"),
+            "the oldest one included"
+        );
+        assert!(sent.iter().all(|l| l["op"] == "release"));
+
+        // Over the bound: a new batch is held without asking.
+        let fresh = conversation();
+        let b = batch(&fresh, vec![event("f", None)]);
+        assert_eq!(r.adm.gate(&b, r.at(3)), Gate::Hold);
+        assert!(r.sent().is_empty(), "backpressure: no new acquire");
+
+        // Acknowledgements bring the backlog under the bound: it is asked for.
+        assert!(!r.reply(serde_json::json!({"op":"released","lease":held_id}), 4));
+        assert!(r.sent().is_empty(), "still at the bound");
+        // 1 + 1029 outstanding: six more bring it to 1023.
+        for (_, id) in waiting.iter().take(5) {
+            r.reply(serde_json::json!({"op":"released","lease":id}), 4);
+        }
+        assert!(r.sent().is_empty(), "1024 outstanding is still the bound");
+        r.reply(serde_json::json!({"op":"released","lease":waiting[5].1}), 4);
+        let sent = r.sent();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["op"], "acquire");
     }
 
     #[test]

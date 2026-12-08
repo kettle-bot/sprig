@@ -5,6 +5,7 @@ mod git;
 mod git_runtime_tests;
 
 mod acp;
+mod admission;
 mod config;
 mod edit_routing;
 mod engram_fetch;
@@ -3546,6 +3547,29 @@ async fn run_harness(
     //      `IN_FLIGHT_DEADLINE_SECS` expires.
     let (steer_ack_tx, mut steer_ack_rx) = mpsc::unbounded_channel::<SteerAckEvent>();
 
+    // External admission (kettle#521). Unset: none of this exists and
+    // dispatch is unchanged.
+    let (mut admission, mut admission_rx, admission_effects_tx) = match &config.admission_socket {
+        Some(path) => {
+            let (io_tx, io_rx) = mpsc::unbounded_channel::<admission::Io>();
+            tracing::info!(socket = %path.display(), "admission controller configured");
+            (
+                Some(admission::Admission::new(
+                    admission::spawn_io(path.clone(), io_tx),
+                    Some(ctx.rest_client.keys.clone()),
+                )),
+                Some(io_rx),
+                Some(spawn_admission_effects(ctx.rest_client.clone())),
+            )
+        }
+        None => (None, None, None),
+    };
+    let mut admission_tick = admission.as_ref().map(|_| {
+        let mut t = tokio::time::interval(admission::HEARTBEAT_INTERVAL);
+        t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        t
+    });
+
     // Startup is complete; the main loop now owns graceful shutdown.
     let _ = startup_ready.send(());
 
@@ -3605,6 +3629,8 @@ async fn run_harness(
         Wake(u32, Result<AgentPool, String>),
         HoldDeadline,
         Recovery(recovery_wake::RecoveryWake),
+        Admission(admission::Io),
+        AdmissionTick,
     }
 
     loop {
@@ -3684,6 +3710,7 @@ async fn run_harness(
                     &ctx,
                     &mut last_activity,
                     observer.as_ref(),
+                    admission.as_mut(),
                 ) {
                     typing_channels.insert(scope, thread_tags);
                 }
@@ -3709,6 +3736,16 @@ async fn run_harness(
             None
         };
         let maintenance_at = pool_ready.then_some(last_maintenance + maintenance_interval);
+
+        // Admission upkeep: turns that ended without a result (panic,
+        // recovery) and waiting batches that left the queue some other way
+        // give their leases back.
+        if let Some(adm) = admission.as_mut() {
+            let task_map = pool.task_map();
+            adm.reap(|turn| task_map.values().any(|m| m.turn_id == turn));
+            adm.retain_waiting(|scope| queue.has_pending_scope(scope));
+            run_admission_effects(adm, &mut pool, admission_effects_tx.as_ref());
+        }
 
         // Borrow result_rx and join_set simultaneously via split-borrow helper.
         pool.retain_held_scopes(|scope| queue.has_pending_scope(scope));
@@ -3765,6 +3802,28 @@ async fn run_harness(
                 _ = pool::AgentPool::wait_for_hold_deadline(hold_deadline), if pool_ready => {
                     Some(PoolEvent::HoldDeadline)
                 },
+                io = async {
+                    match admission_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if io.is_none() {
+                        // The I/O task is gone: stop polling a closed channel
+                        // (it would spin) and hold everything from now on.
+                        tracing::error!("admission I/O task ended — no new turns will start");
+                        admission_rx = None;
+                    }
+                    Some(PoolEvent::Admission(io.unwrap_or(admission::Io::Disconnected)))
+                }
+                _ = async {
+                    match admission_tick.as_mut() {
+                        Some(t) => {
+                            t.tick().await;
+                        }
+                        None => std::future::pending().await,
+                    }
+                } => Some(PoolEvent::AdmissionTick),
                 Some(Err(error)) = wake_tasks.join_next(), if !wake_tasks.is_empty() => {
                     if let Some(attempt) = pool_lifecycle.waking_attempt() {
                         let message = format!("pool wake task failed: {error}");
@@ -3901,6 +3960,9 @@ async fn run_harness(
                                     // complete normally (the relay may reject actions if
                                     // the agent lost access).
                                     let drained_ids = queue.drain_channel(ch);
+                                    if let Some(adm) = admission.as_mut() {
+                                        adm.channel_dropped(ch);
+                                    }
                                     let invalidated = if pool_ready {
                                         pool.invalidate_channel_sessions(ch)
                                     } else {
@@ -4157,6 +4219,17 @@ async fn run_harness(
                                 "admitted event — resolved session scope"
                             );
                             let queued = ingress.push(&mut queue, session_scope);
+                            if queued.accepted {
+                                if let Some(adm) = admission.as_mut() {
+                                    adm.ingress(
+                                        &queued.scope,
+                                        &queued.steer_event,
+                                        event_mentions_agent(&queued.steer_event.event, &pubkey_hex),
+                                        tokio::time::Instant::now(),
+                                    );
+                                    run_admission_effects(adm, &mut pool, admission_effects_tx.as_ref());
+                                }
+                            }
                             // 👀 — immediate "seen" reaction, only if the event
                             // was actually queued (not dropped by DedupMode::Drop).
                             // Fire-and-forget: on rare fast-failure paths the
@@ -4176,7 +4249,7 @@ async fn run_harness(
                             );
                             if pool_ready {
                                 for (scope, thread_tags) in
-                                    dispatch_pending(&mut pool, &mut queue, &ctx, &mut last_activity, observer.as_ref())
+                                    dispatch_pending(&mut pool, &mut queue, &ctx, &mut last_activity, observer.as_ref(), admission.as_mut())
                                 {
                                     typing_channels.insert(scope, thread_tags);
                                 }
@@ -4276,7 +4349,7 @@ async fn run_harness(
                     } else if queue.has_flushable_work() {
                         tracing::debug!("heartbeat_skipped_events");
                         for (scope, thread_tags) in
-                            dispatch_pending(&mut pool, &mut queue, &ctx, &mut last_activity, observer.as_ref())
+                            dispatch_pending(&mut pool, &mut queue, &ctx, &mut last_activity, observer.as_ref(), admission.as_mut())
                         {
                             typing_channels.insert(scope, thread_tags);
                         }
@@ -4377,11 +4450,15 @@ async fn run_harness(
                     &ctx,
                     &mut last_activity,
                     observer.as_ref(),
+                    admission.as_mut(),
                 ) {
                     typing_channels.insert(scope, thread_tags);
                 }
             }
             Some(PoolEvent::Result(result)) => {
+                if let Some(adm) = admission.as_mut() {
+                    adm.finished(&result.turn_id, admission_release_reason(&result.outcome));
+                }
                 // Stop the typing indicator for the completed turn's exact scope,
                 // not the whole channel — a sibling thread still running in the
                 // same channel must keep its indicator.
@@ -4425,6 +4502,7 @@ async fn run_harness(
                     &ctx,
                     &mut last_activity,
                     observer.as_ref(),
+                    admission.as_mut(),
                 ) {
                     typing_channels.insert(scope, thread_tags);
                 }
@@ -4454,6 +4532,7 @@ async fn run_harness(
                     &ctx,
                     &mut last_activity,
                     observer.as_ref(),
+                    admission.as_mut(),
                 ) {
                     typing_channels.insert(scope, thread_tags);
                 }
@@ -4612,6 +4691,7 @@ async fn run_harness(
                     &ctx,
                     &mut last_activity,
                     observer.as_ref(),
+                    admission.as_mut(),
                 ) {
                     typing_channels.insert(scope, thread_tags);
                 }
@@ -4644,6 +4724,7 @@ async fn run_harness(
                             &ctx,
                             &mut last_activity,
                             observer.as_ref(),
+                            admission.as_mut(),
                         ) {
                             typing_channels.insert(scope, thread_tags);
                         }
@@ -4661,6 +4742,34 @@ async fn run_harness(
                     }
                 }
             }
+            Some(PoolEvent::Admission(io)) => {
+                let wake = match admission.as_mut() {
+                    Some(adm) => {
+                        let wake = adm.on_io(io, tokio::time::Instant::now());
+                        run_admission_effects(adm, &mut pool, admission_effects_tx.as_ref());
+                        wake
+                    }
+                    None => false,
+                };
+                if wake && pool_ready {
+                    for (scope, thread_tags) in dispatch_pending(
+                        &mut pool,
+                        &mut queue,
+                        &ctx,
+                        &mut last_activity,
+                        observer.as_ref(),
+                        admission.as_mut(),
+                    ) {
+                        typing_channels.insert(scope, thread_tags);
+                    }
+                }
+            }
+            Some(PoolEvent::AdmissionTick) => {
+                if let Some(adm) = admission.as_mut() {
+                    adm.tick(tokio::time::Instant::now());
+                    run_admission_effects(adm, &mut pool, admission_effects_tx.as_ref());
+                }
+            }
             Some(PoolEvent::HoldDeadline) => {
                 // A held thread must make progress even when every unrelated
                 // relay/timer source is quiet. The deadline is derived from
@@ -4672,12 +4781,19 @@ async fn run_harness(
                     &ctx,
                     &mut last_activity,
                     observer.as_ref(),
+                    admission.as_mut(),
                 ) {
                     typing_channels.insert(scope, thread_tags);
                 }
             }
             None => {} // relay/heartbeat/shutdown branches handled inline above
         }
+    }
+
+    // Give every admission lease back; the controller would otherwise hold
+    // them until their heartbeats lapse.
+    if let Some(adm) = admission.as_mut() {
+        adm.release_all("cancelled");
     }
 
     // Drain wake tasks gracefully rather than aborting: an in-flight
@@ -5345,6 +5461,7 @@ fn dispatch_pending(
     ctx: &Arc<PromptContext>,
     last_activity: &mut tokio::time::Instant,
     observer: Option<&observer::ObserverHandle>,
+    mut admission: Option<&mut admission::Admission>,
 ) -> Vec<(scope::SessionScope, ThreadTags)> {
     // Keyed by the exact session scope, not the channel: two threads dispatching
     // concurrently in one channel get distinct typing entries so completing one
@@ -5409,6 +5526,28 @@ fn dispatch_pending(
             } => Some((held_for, owner_index)),
             pool::HoldDecision::Dispatch => None,
         };
+        // External admission (kettle#521): with a controller configured, a
+        // batch starts only under a granted lease. Asked here, after the
+        // busy-owner hold, so a batch waiting on its owner holds no lease.
+        if let Some(adm) = admission.as_deref_mut() {
+            match adm.gate(&batch, now) {
+                admission::Gate::Dispatch => {}
+                admission::Gate::Hold => {
+                    held.push(batch);
+                    continue;
+                }
+                admission::Gate::Drop => {
+                    tracing::info!(
+                        channel = %channel_id,
+                        scope = %scope.telemetry_label(),
+                        events = batch.events.len(),
+                        "admission refused the turn — batch dropped"
+                    );
+                    queue.mark_complete(&scope);
+                    continue;
+                }
+            }
+        }
         let typing_scope = batch
             .events
             .last()
@@ -5483,6 +5622,9 @@ fn dispatch_pending(
         let (control_tx, control_rx) = tokio::sync::oneshot::channel::<ControlSignal>();
         let turn_id = Uuid::new_v4().to_string();
         let task_turn_id = turn_id.clone();
+        if let Some(adm) = admission.as_deref_mut() {
+            adm.dispatched(&scope, &turn_id, now);
+        }
 
         // Assign ownership before moving the worker into the task. If this is
         // a bounded-hold fork, the new generation immediately invalidates the
@@ -5597,6 +5739,87 @@ fn failure_notice_thread_tags(
 /// dead-letter path so neither duplicates the tokio::spawn block. An edit
 /// whose original was not resolved at admission gets one more lookup here, so
 /// a transient fetch failure does not detach the notice from its thread.
+/// How a finished turn is reported when its admission lease is released.
+fn admission_release_reason(outcome: &PromptOutcome) -> &'static str {
+    match outcome {
+        PromptOutcome::Ok(_) => "done",
+        PromptOutcome::Cancelled | PromptOutcome::CancelDrainTimeout(_) => "cancelled",
+        PromptOutcome::Timeout(_) => "timeout",
+        PromptOutcome::Error(_)
+        | PromptOutcome::ProjectContextIndeterminate(_)
+        | PromptOutcome::AgentExited => "error",
+    }
+}
+
+/// Carry out what the admission state machine asked for: stop turns here,
+/// hand relay writes to the ordered worker from [`spawn_admission_effects`].
+fn run_admission_effects(
+    adm: &mut admission::Admission,
+    pool: &mut AgentPool,
+    relay_writes: Option<&mpsc::UnboundedSender<admission::Effect>>,
+) {
+    for effect in adm.take_effects() {
+        match effect {
+            admission::Effect::Cancel(scope) => {
+                if !signal_in_flight_task_for_scope(pool, &scope, ControlSignal::Cancel) {
+                    tracing::debug!(
+                        scope = %scope.telemetry_label(),
+                        "admission lease lost but no turn is running in the scope"
+                    );
+                }
+            }
+            other => {
+                if let Some(tx) = relay_writes {
+                    let _ = tx.send(other);
+                }
+            }
+        }
+    }
+}
+
+/// One task that carries out admission notices and reactions in order (a
+/// reply must exist before it is edited or deleted).
+fn spawn_admission_effects(rest: relay::RestClient) -> mpsc::UnboundedSender<admission::Effect> {
+    const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+    let (tx, mut rx) = mpsc::unbounded_channel::<admission::Effect>();
+    tokio::spawn(async move {
+        while let Some(effect) = rx.recv().await {
+            match effect {
+                admission::Effect::Submit(event) => {
+                    match tokio::time::timeout(WRITE_TIMEOUT, rest.submit_event(&event)).await {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => tracing::warn!(
+                            kind = event.kind.as_u16(),
+                            "admission notice failed: {e}"
+                        ),
+                        Err(_) => {
+                            tracing::warn!(kind = event.kind.as_u16(), "admission notice timed out")
+                        }
+                    }
+                }
+                admission::Effect::React {
+                    event_id,
+                    emoji,
+                    add,
+                } => {
+                    let write = async {
+                        if add {
+                            pool::reaction_add(&rest, &event_id, emoji).await;
+                        } else {
+                            pool::reaction_remove(&rest, &event_id, emoji).await;
+                        }
+                    };
+                    if tokio::time::timeout(WRITE_TIMEOUT, write).await.is_err() {
+                        tracing::warn!(event_id, emoji, add, "admission reaction timed out");
+                    }
+                }
+                admission::Effect::Cancel(_) => {}
+            }
+        }
+    });
+    tx
+}
+
 fn spawn_failure_notice(
     rest_client: Option<&relay::RestClient>,
     batch: &FlushBatch,
@@ -10169,6 +10392,7 @@ mod build_mcp_servers_tests {
             exit_after_inactivity_secs: 0,
             lazy_pool: false,
             idle_pool_sleep_secs: 0,
+            admission_socket: None,
             replay_floor_unix: None,
             agent_owner: None,
             no_base_prompt: false,
@@ -10865,6 +11089,7 @@ mod error_outcome_emission_tests {
             exit_after_inactivity_secs: 0,
             lazy_pool: false,
             idle_pool_sleep_secs: 0,
+            admission_socket: None,
             replay_floor_unix: None,
             agent_owner: None,
             no_base_prompt: false,
@@ -13108,5 +13333,114 @@ mod observer_payload_trim_tests {
         assert!(leaf.starts_with('…'));
         assert!(leaf.ends_with('…'));
         assert!(leaf.contains("[elided"));
+    }
+}
+
+#[cfg(test)]
+mod admission_dispatch_tests {
+    //! The admission gate's seam in `dispatch_pending` (kettle#521).
+
+    use super::*;
+    use crate::pool::AgentPool;
+    use nostr::{EventBuilder, Keys, Kind};
+
+    fn queue_with_one_event(scope: &scope::SessionScope) -> EventQueue {
+        let mut queue = EventQueue::new(DedupMode::Queue);
+        let event = EventBuilder::new(Kind::Custom(9), "hi")
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+        assert!(queue.push(queue::QueuedEvent {
+            edit: None,
+            channel_id: scope.channel_id(),
+            scope: scope.clone(),
+            event,
+            received_at: std::time::Instant::now(),
+            prompt_tag: String::new(),
+        }));
+        queue
+    }
+
+    fn lease_of(rx: &mut mpsc::UnboundedReceiver<String>) -> String {
+        let line = rx.try_recv().unwrap();
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["op"], "acquire");
+        v["lease"].as_str().unwrap().to_string()
+    }
+
+    fn reply(adm: &mut admission::Admission, json: serde_json::Value) -> bool {
+        adm.on_io(
+            admission::Io::Msg(serde_json::from_value(json).unwrap()),
+            tokio::time::Instant::now(),
+        )
+    }
+
+    #[tokio::test]
+    async fn waiting_batches_stay_queued_and_refused_ones_are_dropped() {
+        let ctx = Arc::new(pool::tests::make_prompt_context_no_owner());
+        let mut pool = AgentPool::from_slots(vec![]);
+        let scope = scope::SessionScope::Conversation {
+            channel_id: Uuid::new_v4(),
+        };
+        let mut queue = queue_with_one_event(&scope);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut adm = admission::Admission::new(tx, None);
+        adm.on_io(admission::Io::Connected, tokio::time::Instant::now());
+        let mut last = tokio::time::Instant::now();
+
+        let started =
+            dispatch_pending(&mut pool, &mut queue, &ctx, &mut last, None, Some(&mut adm));
+        assert!(started.is_empty());
+        let id = lease_of(&mut rx);
+        assert!(queue.has_pending_scope(&scope));
+        assert!(queue.has_flushable_work(), "held, not stuck in flight");
+
+        // Granted but no worker free: requeued, the lease kept.
+        assert!(reply(
+            &mut adm,
+            serde_json::json!({"op":"granted","lease":id})
+        ));
+        dispatch_pending(&mut pool, &mut queue, &ctx, &mut last, None, Some(&mut adm));
+        assert!(rx.try_recv().is_err(), "no release, no new acquire");
+        assert!(queue.has_flushable_work());
+
+        // A lost grant re-asks; the controller then lets it expire.
+        assert!(!reply(
+            &mut adm,
+            serde_json::json!({"op":"lost","lease":id})
+        ));
+        assert_eq!(lease_of(&mut rx), id);
+        assert!(reply(
+            &mut adm,
+            serde_json::json!({"op":"expired","lease":id})
+        ));
+        dispatch_pending(&mut pool, &mut queue, &ctx, &mut last, None, Some(&mut adm));
+        assert!(!queue.has_pending_scope(&scope), "refused batch dropped");
+        assert!(!queue.has_flushable_work());
+    }
+
+    #[tokio::test]
+    async fn without_a_controller_the_batch_is_not_gated() {
+        let ctx = Arc::new(pool::tests::make_prompt_context_no_owner());
+        let mut pool = AgentPool::from_slots(vec![]);
+        let scope = scope::SessionScope::Conversation {
+            channel_id: Uuid::new_v4(),
+        };
+        let mut queue = queue_with_one_event(&scope);
+        let mut last = tokio::time::Instant::now();
+        dispatch_pending(&mut pool, &mut queue, &ctx, &mut last, None, None);
+        // No worker: requeued exactly as before admission existed.
+        assert!(queue.has_flushable_work());
+    }
+
+    #[test]
+    fn release_reasons_follow_the_outcome() {
+        assert_eq!(
+            admission_release_reason(&PromptOutcome::Cancelled),
+            "cancelled"
+        );
+        assert_eq!(
+            admission_release_reason(&PromptOutcome::AgentExited),
+            "error"
+        );
     }
 }

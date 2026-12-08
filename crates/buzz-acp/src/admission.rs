@@ -64,6 +64,13 @@ pub const BACKOFF_MIN: Duration = Duration::from_secs(1);
 pub const BACKOFF_MAX: Duration = Duration::from_secs(10);
 /// Longest line accepted from the controller.
 const MAX_LINE: usize = 64 * 1024;
+/// The controller's cap on lease ids per heartbeat or attach (hostd drops a
+/// connection that sends more).
+const MAX_LEASES_PER_REQUEST: usize = 16;
+/// Releases kept for replay until the controller acknowledges them. Far
+/// above anything two workers produce between reconnects; the bound only
+/// stops a controller that never answers from growing this forever.
+const MAX_OUTSTANDING_RELEASES: usize = 1024;
 
 pub const HOURGLASS: &str = "⏳";
 pub const TEXT_STILL_WAITING: &str =
@@ -285,6 +292,11 @@ struct Waiting {
     status: Status,
     /// The controller has seen this lease (it answered queued or granted).
     acked: bool,
+    /// The grant was confirmed on the current connection (granted,
+    /// heartbeat_ok or attached). Cleared on disconnect: a grant from an
+    /// earlier connection may be gone, so it is not dispatched until attach
+    /// confirms it.
+    confirmed: bool,
     position: Option<u32>,
     since: Instant,
     last_touch: Instant,
@@ -321,6 +333,10 @@ pub struct Admission {
     waiting: HashMap<SessionScope, Waiting>,
     running: HashMap<String, Running>,
     owners: HashMap<String, Owner>,
+    /// Releases not yet acknowledged with `released`, in order, with their
+    /// reason. Replayed on every reconnect: a lease the controller still
+    /// counts would otherwise hold capacity until it fences the container.
+    releases: Vec<(String, String)>,
     effects: Vec<Effect>,
 }
 
@@ -335,6 +351,7 @@ impl Admission {
             waiting: HashMap::new(),
             running: HashMap::new(),
             owners: HashMap::new(),
+            releases: Vec::new(),
             effects: Vec::new(),
         }
     }
@@ -359,6 +376,44 @@ impl Admission {
         });
     }
 
+    /// Give a lease back, and keep asking until the controller acknowledges.
+    fn release(&mut self, id: String, reason: &str) {
+        self.send(Request {
+            op: "release",
+            lease: Some(&id),
+            leases: None,
+            reason: Some(reason),
+        });
+        if self.releases.iter().any(|(r, _)| *r == id) {
+            return;
+        }
+        if self.releases.len() >= MAX_OUTSTANDING_RELEASES {
+            let (dropped, _) = self.releases.remove(0);
+            tracing::warn!(
+                lease = dropped,
+                "admission: too many unacknowledged releases; dropping the oldest"
+            );
+        }
+        self.releases.push((id, reason.to_string()));
+    }
+
+    /// True while a release waits for the controller's acknowledgement.
+    pub fn has_outstanding_releases(&self) -> bool {
+        !self.releases.is_empty()
+    }
+
+    /// Send `op` naming `ids`, at most [`MAX_LEASES_PER_REQUEST`] per line.
+    fn send_leases(&self, op: &str, ids: &[String]) {
+        for chunk in ids.chunks(MAX_LEASES_PER_REQUEST) {
+            self.send(Request {
+                op,
+                lease: None,
+                leases: Some(chunk.iter().map(String::as_str).collect()),
+                reason: None,
+            });
+        }
+    }
+
     /// Decide a batch's fate just before a worker would be claimed for it.
     pub fn gate(&mut self, batch: &FlushBatch, now: Instant) -> Gate {
         let scope = &batch.scope;
@@ -373,7 +428,15 @@ impl Admission {
                 }
             }
             return match w.status {
-                Status::Granted if self.connected => Gate::Dispatch,
+                // Only a grant confirmed on this connection within the
+                // last ACK_TIMEOUT: a silent controller may have lost it.
+                Status::Granted
+                    if self.connected
+                        && w.confirmed
+                        && now.duration_since(w.last_ack) < ACK_TIMEOUT =>
+                {
+                    Gate::Dispatch
+                }
                 Status::Expired | Status::Rejected => {
                     let id = w.id.clone();
                     self.waiting.remove(scope);
@@ -389,6 +452,7 @@ impl Admission {
             channel_id: batch.channel_id,
             status: Status::Pending,
             acked: false,
+            confirmed: false,
             position: None,
             since: now,
             last_touch: now,
@@ -423,7 +487,7 @@ impl Admission {
 
     /// A worker was claimed and the turn `turn_id` started for `scope`, whose
     /// gate said [`Gate::Dispatch`].
-    pub fn dispatched(&mut self, scope: &SessionScope, turn_id: &str, now: Instant) {
+    pub fn dispatched(&mut self, scope: &SessionScope, turn_id: &str) {
         let Some(w) = self.waiting.remove(scope) else {
             return;
         };
@@ -436,7 +500,8 @@ impl Admission {
                 scope: scope.clone(),
                 channel_id: w.channel_id,
                 threads: w.notices.into_iter().map(|n| n.thread).collect(),
-                last_ack: w.last_ack.max(now),
+                // The last real acknowledgement, not the dispatch time.
+                last_ack: w.last_ack,
                 lost: false,
             },
         );
@@ -449,12 +514,7 @@ impl Admission {
             return;
         };
         self.owners.remove(&r.id);
-        self.send(Request {
-            op: "release",
-            lease: Some(&r.id),
-            leases: None,
-            reason: Some(reason),
-        });
+        self.release(r.id, reason);
     }
 
     /// Release the leases of turns that ended without a result (`live` says
@@ -482,34 +542,25 @@ impl Admission {
                 continue;
             };
             self.owners.remove(&w.id);
-            self.send(Request {
-                op: "release",
-                lease: Some(&w.id),
-                leases: None,
-                reason: Some("cancelled"),
-            });
+            self.release(w.id, "cancelled");
         }
     }
 
-    /// Shutting down: give every lease back, running or waiting.
-    pub fn release_all(&mut self, reason: &str) {
-        let ids: Vec<String> = self
-            .running
-            .values()
-            .map(|r| r.id.clone())
-            .chain(self.waiting.values().map(|w| w.id.clone()))
-            .collect();
-        for id in &ids {
-            self.send(Request {
-                op: "release",
-                lease: Some(id),
-                leases: None,
-                reason: Some(reason),
-            });
+    /// Shutting down: give back every waiting batch's lease (those batches
+    /// will never run). Running turns keep theirs until [`finished`] reports
+    /// that their worker stopped; a turn whose stop can't be confirmed keeps
+    /// its lease for the controller to fence.
+    ///
+    /// [`finished`]: Self::finished
+    pub fn release_waiting(&mut self, reason: &str) {
+        let scopes: Vec<SessionScope> = self.waiting.keys().cloned().collect();
+        for scope in scopes {
+            self.clear_waiting(&scope, None);
+            if let Some(w) = self.waiting.remove(&scope) {
+                self.owners.remove(&w.id);
+                self.release(w.id, reason);
+            }
         }
-        self.running.clear();
-        self.waiting.clear();
-        self.owners.clear();
     }
 
     /// An accepted event joined `scope`'s queue. A mention of this agent
@@ -571,17 +622,13 @@ impl Admission {
             .map(|(s, _)| s.clone())
             .collect();
         for s in scopes {
+            self.clear_waiting(&s, None);
             let Some(w) = self.waiting.remove(&s) else {
                 continue;
             };
             self.owners.remove(&w.id);
             // Released even if unanswered: an acquire may be in flight.
-            self.send(Request {
-                op: "release",
-                lease: Some(&w.id),
-                leases: None,
-                reason: Some("cancelled"),
-            });
+            self.release(w.id, "cancelled");
         }
     }
 
@@ -591,6 +638,16 @@ impl Admission {
         match io {
             Io::Connected => {
                 self.connected = true;
+                // Unacknowledged releases first: the controller may never
+                // have seen them (hostd acknowledges a repeat as well).
+                for (id, reason) in self.releases.clone() {
+                    self.send(Request {
+                        op: "release",
+                        lease: Some(&id),
+                        leases: None,
+                        reason: Some(&reason),
+                    });
+                }
                 let known: Vec<String> = self
                     .waiting
                     .values()
@@ -598,14 +655,7 @@ impl Admission {
                     .map(|w| w.id.clone())
                     .chain(self.running.values().map(|r| r.id.clone()))
                     .collect();
-                if !known.is_empty() {
-                    self.send(Request {
-                        op: "attach",
-                        lease: None,
-                        leases: Some(known.iter().map(String::as_str).collect()),
-                        reason: None,
-                    });
-                }
+                self.send_leases("attach", &known);
                 let fresh: Vec<String> = self
                     .waiting
                     .values()
@@ -619,6 +669,9 @@ impl Admission {
             }
             Io::Disconnected => {
                 self.connected = false;
+                for w in self.waiting.values_mut() {
+                    w.confirmed = false;
+                }
                 false
             }
             Io::Msg(m) => self.on_message(m, now),
@@ -669,6 +722,7 @@ impl Admission {
                         if matches!(w.status, Status::Pending | Status::Queued | Status::Granted) {
                             w.status = Status::Queued;
                             w.acked = true;
+                            w.confirmed = false;
                         }
                     }
                 }
@@ -677,7 +731,10 @@ impl Admission {
                 }
                 dispatch
             }
-            "released" => false,
+            "released" => {
+                self.releases.retain(|(id, _)| *id != lease);
+                false
+            }
             "error" => {
                 tracing::warn!(reason = ?m.reason, "admission controller reported an error");
                 false
@@ -706,6 +763,8 @@ impl Admission {
             Some(Owner::Waiting(scope)) => {
                 if let Some(w) = self.waiting.get_mut(scope) {
                     w.last_ack = now;
+                    // Only held leases are confirmed: the grant is current.
+                    w.confirmed = w.status == Status::Granted;
                 }
             }
             None => {}
@@ -724,6 +783,7 @@ impl Admission {
         }
         w.status = Status::Granted;
         w.acked = true;
+        w.confirmed = true;
         w.last_ack = now;
         self.clear_waiting(&scope, None);
         true
@@ -755,6 +815,7 @@ impl Admission {
                 };
                 w.status = Status::Pending;
                 w.acked = false;
+                w.confirmed = false;
                 w.last_ack = now;
                 let id = w.id.clone();
                 self.acquire(&id);
@@ -799,13 +860,26 @@ impl Admission {
                     .map(|w| w.id.clone()),
             )
             .collect();
-        if !held.is_empty() {
-            self.send(Request {
-                op: "heartbeat",
-                lease: None,
-                leases: Some(held.iter().map(String::as_str).collect()),
-                reason: None,
-            });
+        self.send_leases("heartbeat", &held);
+        // An unclaimed grant the controller stopped confirming may be gone:
+        // ask again (an acquire for a held lease just answers granted).
+        if self.connected {
+            let stale: Vec<String> = self
+                .waiting
+                .values_mut()
+                .filter(|w| {
+                    w.status == Status::Granted && now.duration_since(w.last_ack) >= ACK_TIMEOUT
+                })
+                .map(|w| {
+                    w.status = Status::Pending;
+                    w.confirmed = false;
+                    w.last_ack = now;
+                    w.id.clone()
+                })
+                .collect();
+            for id in stale {
+                self.acquire(&id);
+            }
         }
         let stale: Vec<String> = self
             .running
@@ -1071,7 +1145,7 @@ mod tests {
             assert!(self.reply(serde_json::json!({"op":"granted","lease":id}), 0));
             let now = self.t0;
             assert_eq!(self.adm.gate(b, now), Gate::Dispatch);
-            self.adm.dispatched(&b.scope, turn, now);
+            self.adm.dispatched(&b.scope, turn);
             self.adm.take_effects();
             id
         }
@@ -1122,7 +1196,7 @@ mod tests {
 
         assert!(r.reply(serde_json::json!({"op":"granted","lease":id}), 2));
         assert_eq!(r.adm.gate(&b, r.t0), Gate::Dispatch);
-        r.adm.dispatched(&scope, "turn-1", r.t0);
+        r.adm.dispatched(&scope, "turn-1");
 
         r.adm.finished("turn-1", "done");
         assert_eq!(
@@ -1490,19 +1564,204 @@ mod tests {
         let id_d = r.run(&batch(&d, vec![event("d", None)]), "turn-d");
         let e = conversation();
         let id_e = r.acquire(&batch(&e, vec![event("e", None)]));
-        r.adm.release_all("cancelled");
-        let mut released: Vec<String> = r
-            .sent()
-            .into_iter()
-            .map(|v| {
-                assert_eq!(v["op"], "release");
-                v["lease"].as_str().unwrap().to_string()
-            })
-            .collect();
-        released.sort();
-        let mut want = vec![id_d, id_e];
-        want.sort();
-        assert_eq!(released, want);
+        r.adm.release_waiting("cancelled");
+        assert_eq!(
+            r.sent(),
+            vec![serde_json::json!({"op":"release","lease":id_e,"reason":"cancelled"})],
+            "a running turn keeps its lease until its worker stops"
+        );
+        r.adm.finished("turn-d", "cancelled");
+        assert_eq!(
+            r.sent(),
+            vec![serde_json::json!({"op":"release","lease":id_d,"reason":"cancelled"})]
+        );
+    }
+
+    fn release(id: &str, reason: &str) -> Value {
+        serde_json::json!({"op":"release","lease":id,"reason":reason})
+    }
+
+    #[test]
+    fn release_during_disconnect_is_replayed_until_acknowledged() {
+        let mut r = Rig::new(true);
+        let scope = conversation();
+        let id = r.run(&batch(&scope, vec![event("hi", None)]), "turn-1");
+
+        // Finished while disconnected: nothing can be written yet.
+        assert!(!r.adm.on_io(Io::Disconnected, r.at(1)));
+        r.adm.finished("turn-1", "done");
+        assert!(r.sent().is_empty());
+        assert!(r.adm.has_outstanding_releases());
+
+        // Reconnect: the release goes first, and the lease is not attached.
+        assert!(!r.adm.on_io(Io::Connected, r.at(2)));
+        assert_eq!(r.sent(), vec![release(&id, "done")]);
+        assert!(!r.reply(serde_json::json!({"op":"released","lease":id}), 3));
+        assert!(!r.adm.has_outstanding_releases());
+        assert!(!r.adm.on_io(Io::Disconnected, r.at(4)));
+        assert!(!r.adm.on_io(Io::Connected, r.at(5)));
+        assert!(r.sent().is_empty(), "acknowledged: never sent again");
+    }
+
+    #[test]
+    fn release_delivered_but_unacknowledged_is_sent_again() {
+        let mut r = Rig::new(true);
+        let scope = conversation();
+        let id = r.run(&batch(&scope, vec![event("hi", None)]), "turn-1");
+        r.adm.finished("turn-1", "error");
+        assert_eq!(r.sent(), vec![release(&id, "error")]);
+
+        // The connection drops before `released` arrives.
+        assert!(!r.adm.on_io(Io::Disconnected, r.at(1)));
+        assert!(!r.adm.on_io(Io::Connected, r.at(2)));
+        assert_eq!(r.sent(), vec![release(&id, "error")]);
+        assert!(!r.adm.on_io(Io::Disconnected, r.at(3)));
+        assert!(!r.adm.on_io(Io::Connected, r.at(4)));
+        assert_eq!(r.sent(), vec![release(&id, "error")], "until acknowledged");
+        assert!(!r.reply(serde_json::json!({"op":"released","lease":id}), 5));
+        assert!(!r.adm.has_outstanding_releases());
+    }
+
+    #[test]
+    fn a_grant_from_an_earlier_connection_waits_for_attach() {
+        for answer in ["held", "lost"] {
+            let mut r = Rig::new(true);
+            let scope = conversation();
+            let b = batch(&scope, vec![event("hi", None)]);
+            let id = r.acquire(&b);
+            assert!(r.reply(serde_json::json!({"op":"granted","lease":id}), 1));
+            assert_eq!(r.adm.gate(&b, r.at(1)), Gate::Dispatch);
+
+            assert!(!r.adm.on_io(Io::Disconnected, r.at(2)));
+            assert!(!r.adm.on_io(Io::Connected, r.at(3)));
+            assert_eq!(
+                r.sent(),
+                vec![serde_json::json!({"op":"attach","leases":[id]})]
+            );
+            // A worker frees up before the attach reply.
+            assert_eq!(r.adm.gate(&b, r.at(3)), Gate::Hold, "{answer}");
+
+            let reply = match answer {
+                "held" => serde_json::json!({"op":"attached","held":[id],"queued":[],"lost":[]}),
+                _ => serde_json::json!({"op":"attached","held":[],"queued":[],"lost":[id]}),
+            };
+            let wake = r.reply(reply, 4);
+            if answer == "held" {
+                assert!(wake);
+                assert_eq!(r.adm.gate(&b, r.at(4)), Gate::Dispatch);
+            } else {
+                assert_eq!(r.adm.gate(&b, r.at(4)), Gate::Hold);
+                assert_eq!(
+                    r.sent(),
+                    vec![serde_json::json!({"op":"acquire","lease":id})]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_unconfirmed_grant_goes_stale_and_is_asked_for_again() {
+        let mut r = Rig::new(true);
+        let scope = conversation();
+        let b = batch(&scope, vec![event("hi", None)]);
+        let id = r.acquire(&b);
+        assert!(r.reply(serde_json::json!({"op":"granted","lease":id}), 0));
+
+        // The controller goes silent while no worker is free.
+        r.adm.tick(r.at(10));
+        r.adm.tick(r.at(20));
+        r.sent();
+        assert_eq!(r.adm.gate(&b, r.at(29)), Gate::Dispatch);
+        assert_eq!(
+            r.adm.gate(&b, r.at(30)),
+            Gate::Hold,
+            "no grant older than 30 s"
+        );
+        r.adm.tick(r.at(30));
+        let sent = r.sent();
+        assert!(
+            sent.contains(&serde_json::json!({"op":"acquire","lease":id})),
+            "{sent:?}"
+        );
+        assert_eq!(r.adm.gate(&b, r.at(31)), Gate::Hold);
+        // Asked once, not on every tick.
+        r.adm.tick(r.at(40));
+        assert!(
+            !r.sent().iter().any(|l| l["op"] == "acquire"),
+            "a re-ask is not repeated"
+        );
+
+        // The controller answers again: dispatchable.
+        assert!(r.reply(serde_json::json!({"op":"granted","lease":id}), 32));
+        assert_eq!(r.adm.gate(&b, r.at(32)), Gate::Dispatch);
+    }
+
+    #[test]
+    fn heartbeat_ok_keeps_an_unclaimed_grant_fresh() {
+        let mut r = Rig::new(true);
+        let scope = conversation();
+        let b = batch(&scope, vec![event("hi", None)]);
+        let id = r.acquire(&b);
+        assert!(r.reply(serde_json::json!({"op":"granted","lease":id}), 0));
+        assert!(!r.reply(serde_json::json!({"op":"heartbeat_ok","leases":[id]}), 25));
+        assert_eq!(r.adm.gate(&b, r.at(50)), Gate::Dispatch);
+    }
+
+    #[test]
+    fn dispatch_keeps_the_last_real_acknowledgement() {
+        let mut r = Rig::new(true);
+        let scope = conversation();
+        let b = batch(&scope, vec![event("hi", None)]);
+        let id = r.acquire(&b);
+        assert!(r.reply(serde_json::json!({"op":"granted","lease":id}), 0));
+        // Claimed at 25 s: the turn has 5 s, not 30, before it must be
+        // confirmed.
+        assert_eq!(r.adm.gate(&b, r.at(25)), Gate::Dispatch);
+        r.adm.dispatched(&scope, "turn-1");
+        r.adm.take_effects();
+        r.adm.tick(r.at(30));
+        let fx = r.adm.take_effects();
+        assert!(matches!(&fx[0], Effect::Cancel(s) if *s == scope), "{fx:?}");
+    }
+
+    #[test]
+    fn attach_and_heartbeat_name_at_most_16_leases_per_line() {
+        let mut r = Rig::new(true);
+        let mut ids = Vec::new();
+        for _ in 0..17 {
+            let b = batch(&conversation(), vec![event("hi", None)]);
+            let id = r.acquire(&b);
+            assert!(!r.reply(
+                serde_json::json!({"op":"queued","lease":id,"position":0}),
+                0
+            ));
+            ids.push(id);
+        }
+        assert!(!r.adm.on_io(Io::Disconnected, r.at(1)));
+        assert!(!r.adm.on_io(Io::Connected, r.at(2)));
+        let sent = r.sent();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        let mut attached = Vec::new();
+        for line in &sent {
+            assert_eq!(line["op"], "attach");
+            let leases = line["leases"].as_array().unwrap();
+            assert!(leases.len() <= 16);
+            attached.extend(leases.iter().map(|v| v.as_str().unwrap().to_string()));
+        }
+        attached.sort();
+        ids.sort();
+        assert_eq!(attached, ids);
+
+        // Every lease granted: the heartbeat is chunked the same way.
+        for id in &ids {
+            r.reply(serde_json::json!({"op":"granted","lease":id}), 3);
+        }
+        r.adm.tick(r.at(10));
+        let sent = r.sent();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!(sent
+            .iter()
+            .all(|l| l["op"] == "heartbeat" && l["leases"].as_array().unwrap().len() <= 16));
     }
 
     #[test]

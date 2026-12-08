@@ -3553,6 +3553,11 @@ async fn run_harness(
         Some(path) => {
             let (io_tx, io_rx) = mpsc::unbounded_channel::<admission::Io>();
             tracing::info!(socket = %path.display(), "admission controller configured");
+            if config.heartbeat_interval_secs > 0 {
+                tracing::warn!(
+                    "scheduled heartbeat prompts are skipped while an admission controller is configured"
+                );
+            }
             (
                 Some(admission::Admission::new(
                     admission::spawn_io(path.clone(), io_tx),
@@ -4354,7 +4359,7 @@ async fn run_harness(
                             typing_channels.insert(scope, thread_tags);
                         }
                     } else if pool.any_idle() {
-                        dispatch_heartbeat(&mut pool, &ctx, &mut heartbeat_in_flight);
+                        dispatch_heartbeat(&mut pool, &ctx, &mut heartbeat_in_flight, admission.is_some());
                     } else {
                         tracing::debug!("heartbeat_skipped_busy");
                     }
@@ -4790,10 +4795,10 @@ async fn run_harness(
         }
     }
 
-    // Give every admission lease back; the controller would otherwise hold
-    // them until their heartbeats lapse.
+    // Queued batches will never run: give their leases back now. Running
+    // turns release theirs below, once their worker has stopped.
     if let Some(adm) = admission.as_mut() {
-        adm.release_all("cancelled");
+        adm.release_waiting("cancelled");
     }
 
     // Drain wake tasks gracefully rather than aborting: an in-flight
@@ -4824,44 +4829,12 @@ async fn run_harness(
     // 30 s is generous for in-flight prompts to be cancelled; using
     // max_turn_duration here would cause Ctrl+C to hang for up to an hour.
     let grace = Duration::from_secs(30);
-    // Best-effort drain of both join_set and result_rx during the grace period.
-    // Tasks that finish normally send their OwnedAgent through result_rx — we
-    // explicitly shut them down here to reap child processes. If the grace
-    // period expires, remaining tasks are aborted and fall back to
-    // AcpClient::Drop (start_kill + try_wait — best-effort, not guaranteed).
-    let (rx_ref, js_ref) = pool.rx_and_join_set();
-    let shutdown_result = tokio::time::timeout(grace, async {
-        loop {
-            tokio::select! {
-                result = js_ref.join_next() => {
-                    match result {
-                        Some(Err(e)) => tracing::warn!("task error during shutdown: {e}"),
-                        Some(Ok(())) => {}
-                        None => break, // join_set empty
-                    }
-                }
-                maybe_result = rx_ref.recv() => {
-                    if let Some(mut pr) = maybe_result {
-                        let idx = pr.agent.index;
-                        pr.agent.acp.shutdown().await;
-                        tracing::debug!(agent = idx, "reaped checked-out agent on shutdown");
-                    }
-                    // If None, channel closed — tasks are done.
-                }
-            }
-        }
-    })
-    .await;
-    if shutdown_result.is_err() {
-        tracing::warn!("grace period expired, aborting remaining tasks");
-        pool.join_set.shutdown().await;
-    }
-    // Drain any remaining results that arrived after join_set drained but
-    // before tasks were aborted.
-    while let Ok(mut pr) = pool.result_rx_try_recv() {
-        let idx = pr.agent.index;
-        pr.agent.acp.shutdown().await;
-        tracing::debug!(agent = idx, "reaped late-arriving agent on shutdown");
+    drain_in_flight_on_shutdown(&mut pool, admission.as_mut(), grace).await;
+    // Turns that panicked or were aborted keep their leases: nothing
+    // confirmed their worker stopped, so the controller fences them. Wait
+    // briefly for the releases above to be acknowledged.
+    if let (Some(adm), Some(rx)) = (admission.as_mut(), admission_rx.as_mut()) {
+        flush_admission_releases(adm, rx, Duration::from_secs(3)).await;
     }
     // Explicitly shut down idle agents still sitting in their slots.
     for slot in pool.agents_mut().iter_mut() {
@@ -5623,7 +5596,7 @@ fn dispatch_pending(
         let turn_id = Uuid::new_v4().to_string();
         let task_turn_id = turn_id.clone();
         if let Some(adm) = admission.as_deref_mut() {
-            adm.dispatched(&scope, &turn_id, now);
+            adm.dispatched(&scope, &turn_id);
         }
 
         // Assign ownership before moving the worker into the task. If this is
@@ -5739,6 +5712,82 @@ fn failure_notice_thread_tags(
 /// dead-letter path so neither duplicates the tokio::spawn block. An edit
 /// whose original was not resolved at admission gets one more lookup here, so
 /// a transient fetch failure does not detach the notice from its thread.
+/// Shutdown: wait up to `grace` for in-flight prompts, reaping each returned
+/// worker and only then releasing its admission lease; abort what remains.
+async fn drain_in_flight_on_shutdown(
+    pool: &mut AgentPool,
+    mut admission: Option<&mut admission::Admission>,
+    grace: Duration,
+) {
+    // Best-effort drain of both join_set and result_rx during the grace period.
+    // Tasks that finish normally send their OwnedAgent through result_rx — we
+    // explicitly shut them down here to reap child processes. If the grace
+    // period expires, remaining tasks are aborted and fall back to
+    // AcpClient::Drop (start_kill + try_wait — best-effort, not guaranteed).
+    let (rx_ref, js_ref) = pool.rx_and_join_set();
+    let shutdown_result = tokio::time::timeout(grace, async {
+        loop {
+            tokio::select! {
+                result = js_ref.join_next() => {
+                    match result {
+                        Some(Err(e)) => tracing::warn!("task error during shutdown: {e}"),
+                        Some(Ok(())) => {}
+                        None => break, // join_set empty
+                    }
+                }
+                maybe_result = rx_ref.recv() => {
+                    if let Some(mut pr) = maybe_result {
+                        let idx = pr.agent.index;
+                        pr.agent.acp.shutdown().await;
+                        tracing::debug!(agent = idx, "reaped checked-out agent on shutdown");
+                        // The worker is stopped: only now is its slot free.
+                        if let Some(adm) = admission.as_deref_mut() {
+                            adm.finished(&pr.turn_id, "cancelled");
+                        }
+                    }
+                    // If None, channel closed — tasks are done.
+                }
+            }
+        }
+    })
+    .await;
+    if shutdown_result.is_err() {
+        tracing::warn!("grace period expired, aborting remaining tasks");
+        pool.join_set.shutdown().await;
+    }
+    // Drain any remaining results that arrived after join_set drained but
+    // before tasks were aborted.
+    while let Ok(mut pr) = pool.result_rx_try_recv() {
+        let idx = pr.agent.index;
+        pr.agent.acp.shutdown().await;
+        tracing::debug!(agent = idx, "reaped late-arriving agent on shutdown");
+        if let Some(adm) = admission.as_deref_mut() {
+            adm.finished(&pr.turn_id, "cancelled");
+        }
+    }
+}
+
+/// Feed controller replies to `adm` until every release is acknowledged or
+/// `limit` passes (shutdown: the process is about to exit).
+async fn flush_admission_releases(
+    adm: &mut admission::Admission,
+    rx: &mut mpsc::UnboundedReceiver<admission::Io>,
+    limit: Duration,
+) {
+    let deadline = tokio::time::Instant::now() + limit;
+    while adm.has_outstanding_releases() {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(io)) => {
+                adm.on_io(io, tokio::time::Instant::now());
+            }
+            Ok(None) | Err(_) => {
+                tracing::warn!("admission releases not acknowledged before exit");
+                return;
+            }
+        }
+    }
+}
+
 /// How a finished turn is reported when its admission lease is released.
 fn admission_release_reason(outcome: &PromptOutcome) -> &'static str {
     match outcome {
@@ -6417,8 +6466,15 @@ fn dispatch_heartbeat(
     pool: &mut AgentPool,
     ctx: &Arc<PromptContext>,
     heartbeat_in_flight: &mut bool,
+    admission_configured: bool,
 ) {
     if *heartbeat_in_flight {
+        return;
+    }
+    // A scheduled prompt is a new turn, and there is no lease for it: with
+    // an admission controller configured it is deferred, not run.
+    if admission_configured {
+        tracing::debug!("heartbeat_skipped_admission");
         return;
     }
     let agent = match pool.try_claim(None) {
@@ -13430,6 +13486,140 @@ mod admission_dispatch_tests {
         dispatch_pending(&mut pool, &mut queue, &ctx, &mut last, None, None);
         // No worker: requeued exactly as before admission existed.
         assert!(queue.has_flushable_work());
+    }
+
+    async fn inert_agent(index: usize) -> pool::OwnedAgent {
+        pool::OwnedAgent {
+            index,
+            acp: crate::acp::AcpClient::spawn("cat", &[], &[], false)
+                .await
+                .expect("spawn cat as inert agent"),
+            state: Default::default(),
+            model_capabilities: None,
+            desired_model: None,
+            model_overridden: false,
+            desired_model_request_id: None,
+            desired_model_pending_ack: false,
+            startup_effort: None,
+            agent_name: "unknown".into(),
+            goose_system_prompt_supported: None,
+            protocol_version: 1,
+        }
+    }
+
+    /// An admission state machine holding one running lease for `turn`.
+    fn running_lease(
+        turn: &str,
+    ) -> (
+        admission::Admission,
+        mpsc::UnboundedReceiver<String>,
+        String,
+    ) {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut adm = admission::Admission::new(tx, None);
+        let now = tokio::time::Instant::now();
+        adm.on_io(admission::Io::Connected, now);
+        let scope = scope::SessionScope::Conversation {
+            channel_id: Uuid::new_v4(),
+        };
+        let batch = FlushBatch {
+            channel_id: scope.channel_id(),
+            scope: scope.clone(),
+            events: Vec::new(),
+            cancelled_events: Vec::new(),
+            cancel_reason: None,
+        };
+        assert_eq!(adm.gate(&batch, now), admission::Gate::Hold);
+        let id = lease_of(&mut rx);
+        assert!(reply(
+            &mut adm,
+            serde_json::json!({"op":"granted","lease":id})
+        ));
+        assert_eq!(adm.gate(&batch, now), admission::Gate::Dispatch);
+        adm.dispatched(&scope, turn);
+        (adm, rx, id)
+    }
+
+    #[tokio::test]
+    async fn shutdown_releases_a_running_lease_only_after_its_worker_stops() {
+        let (mut adm, mut rx, id) = running_lease("turn-1");
+        let mut pool = AgentPool::from_slots(vec![]);
+        let result_tx = pool.result_tx();
+        let agent = inert_agent(0).await;
+        let delay = Duration::from_millis(300);
+        pool.join_set.spawn(async move {
+            // The worker takes a while to stop.
+            tokio::time::sleep(delay).await;
+            let _ = result_tx.send(PromptResult {
+                agent,
+                source: pool::PromptSource::Heartbeat,
+                turn_id: "turn-1".into(),
+                outcome: PromptOutcome::Cancelled,
+                batch: None,
+            });
+        });
+
+        adm.release_waiting("cancelled");
+        assert!(
+            rx.try_recv().is_err(),
+            "nothing released before the worker stops"
+        );
+        let started = tokio::time::Instant::now();
+        drain_in_flight_on_shutdown(&mut pool, Some(&mut adm), Duration::from_secs(10)).await;
+        assert!(started.elapsed() >= delay);
+        let line: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(
+            line,
+            serde_json::json!({"op":"release","lease":id,"reason":"cancelled"})
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_keeps_the_lease_of_a_worker_it_had_to_abort() {
+        let (mut adm, mut rx, _id) = running_lease("turn-1");
+        let mut pool = AgentPool::from_slots(vec![]);
+        pool.join_set.spawn(std::future::pending::<()>());
+        drain_in_flight_on_shutdown(&mut pool, Some(&mut adm), Duration::from_millis(100)).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "an unconfirmed stop is left for the controller to fence"
+        );
+        assert!(!adm.has_outstanding_releases());
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_release_acknowledgements() {
+        let (mut adm, mut out, id) = running_lease("turn-1");
+        adm.finished("turn-1", "cancelled");
+        out.try_recv().unwrap();
+        let (io_tx, mut io_rx) = mpsc::unbounded_channel();
+        io_tx
+            .send(admission::Io::Msg(
+                serde_json::from_value(serde_json::json!({"op":"released","lease":id})).unwrap(),
+            ))
+            .unwrap();
+        flush_admission_releases(&mut adm, &mut io_rx, Duration::from_secs(5)).await;
+        assert!(!adm.has_outstanding_releases());
+    }
+
+    #[tokio::test]
+    async fn scheduled_heartbeat_prompts_wait_for_no_lease_under_admission() {
+        let ctx = Arc::new(pool::tests::make_prompt_context_no_owner());
+        for admission_configured in [true, false] {
+            let mut pool = AgentPool::from_slots(vec![Some(inert_agent(0).await)]);
+            let mut in_flight = false;
+            dispatch_heartbeat(&mut pool, &ctx, &mut in_flight, admission_configured);
+            assert_eq!(
+                in_flight, !admission_configured,
+                "admission={admission_configured}"
+            );
+            assert_eq!(
+                pool.any_idle(),
+                admission_configured,
+                "admission={admission_configured}"
+            );
+            pool.join_set.abort_all();
+        }
     }
 
     #[test]

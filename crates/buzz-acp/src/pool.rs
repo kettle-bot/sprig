@@ -705,6 +705,96 @@ pub enum TimeoutKind {
     /// `recently_active` is true when the agent produced output within
     /// `RECENT_ACTIVITY_WINDOW` of the hard-cap firing.
     Hard { recently_active: bool },
+    /// The turn-slot stall rule fired (see [`crate::stall`]). Only produced
+    /// when an admission controller is configured. `stopped` is true once
+    /// the turn is known to have ended: the agent acknowledged the cancel,
+    /// or its process exit was confirmed. Until then the turn's lease is
+    /// kept for the controller to fence.
+    Stalled {
+        /// The rule that fired.
+        kind: crate::stall::StallKind,
+        /// Whether the turn's stop was confirmed.
+        stopped: bool,
+    },
+}
+
+impl TimeoutKind {
+    /// The timeout kind a soft (cancel-and-respawn) ACP timeout error maps
+    /// to: [`AcpError::Stalled`] keeps its rule, anything else is idle.
+    fn soft(error: &AcpError) -> Self {
+        match error {
+            AcpError::Stalled(kind) => Self::Stalled {
+                kind: *kind,
+                stopped: false,
+            },
+            _ => Self::Idle,
+        }
+    }
+}
+
+/// Outcome for an agent that exited while a soft timeout was being
+/// cancelled. A stall keeps its outcome so its batch is still dropped with
+/// the stall notice instead of being retried; an idle timeout reports the
+/// exit as before.
+fn exited_outcome(kind: TimeoutKind) -> PromptOutcome {
+    match kind {
+        TimeoutKind::Stalled { .. } => PromptOutcome::Timeout(kind),
+        _ => PromptOutcome::AgentExited,
+    }
+}
+
+/// Stops a worker's ACP process; true only when its exit was confirmed.
+pub type ReapAcp =
+    for<'a> fn(
+        &'a mut AcpClient,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>;
+
+/// The production [`ReapAcp`]: kill the process group and wait (bounded).
+pub fn reap_acp(
+    acp: &mut AcpClient,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
+    Box::pin(acp.shutdown())
+}
+
+/// Cancel a soft-timed-out turn. A stall gets only [`CONTROL_CANCEL_GRACE`]
+/// from the moment it fired, writes included: an agent that ignores the
+/// cancel, keeps streaming, or stops reading stdin must not hold its slot
+/// past it.
+async fn cancel_soft_timeout(
+    acp: &mut AcpClient,
+    ctx: &PromptContext,
+    session_id: &str,
+    kind: TimeoutKind,
+) -> Result<StopReason, AcpError> {
+    match kind {
+        TimeoutKind::Stalled { .. } => acp.cancel_within(session_id, CONTROL_CANCEL_GRACE).await,
+        _ => acp.cancel_with_cleanup(session_id, ctx.idle_timeout).await,
+    }
+}
+
+/// After a stall's cancel, settle whether the turn stopped: an acknowledged
+/// cancel ends it; otherwise reap the process and trust only a confirmed
+/// exit. Other timeout kinds pass through unchanged.
+async fn confirm_stall_stop(
+    kind: TimeoutKind,
+    cancel: &Result<StopReason, AcpError>,
+    acp: &mut AcpClient,
+    ctx: &PromptContext,
+) -> TimeoutKind {
+    let TimeoutKind::Stalled { kind, .. } = kind else {
+        return kind;
+    };
+    let stopped = match cancel {
+        Ok(_) => true,
+        Err(_) => (ctx.reap)(acp).await,
+    };
+    if !stopped {
+        tracing::error!(
+            target: "pool::prompt",
+            "stalled worker's exit is unconfirmed — keeping its lease for the controller to fence"
+        );
+    }
+    TimeoutKind::Stalled { kind, stopped }
 }
 
 /// Outcome of a prompt task.
@@ -887,6 +977,12 @@ impl ChannelInfoResolver {
 }
 
 pub struct PromptContext {
+    /// Stall rule thresholds (kettle#521); `None` without an admission
+    /// controller, and then turns are bounded only by the timeouts.
+    pub stall: Option<crate::stall::StallConfig>,
+    /// Stops a stalled worker whose cancel wasn't acknowledged
+    /// ([`reap_acp`] in production).
+    pub reap: ReapAcp,
     pub mcp_servers: Vec<McpServer>,
     pub initial_message: Option<String>,
     pub idle_timeout: Duration,
@@ -2468,6 +2564,9 @@ pub async fn run_prompt_task(
     // concurrent threads in the same channel's activity.
     let observer_thread_root = source.scope().and_then(SessionScope::root_event_id);
     let turn_started_at = chrono::Utc::now().to_rfc3339();
+    // Arm the turn-slot stall rule for this turn's prompts (None without an
+    // admission controller, which keeps the plain idle timeout).
+    agent.acp.set_stall_config(ctx.stall);
     agent.acp.set_observer_context(observer::context_for_turn(
         observer_channel_id,
         None,
@@ -2932,17 +3031,16 @@ pub async fn run_prompt_task(
                     );
                     return;
                 }
-                Err(AcpError::IdleTimeout(_)) => {
+                Err(e @ (AcpError::IdleTimeout(_) | AcpError::Stalled(_))) => {
+                    let kind = TimeoutKind::soft(&e);
                     tracing::warn!(
                         target: "pool::session",
-                        "initial_message idle timeout ({}s) for channel {cid} — cancelling",
+                        "initial_message {e} (idle timeout {}s) for channel {cid} — cancelling",
                         ctx.idle_timeout.as_secs()
                     );
-                    match agent
-                        .acp
-                        .cancel_with_cleanup(&session_id, ctx.idle_timeout)
-                        .await
-                    {
+                    let cancel = cancel_soft_timeout(&mut agent.acp, &ctx, &session_id, kind).await;
+                    let kind = confirm_stall_stop(kind, &cancel, &mut agent.acp, &ctx).await;
+                    match cancel {
                         Ok(stop_reason) => {
                             let usage = agent.acp.take_turn_usage();
                             publish_agent_turn_metric(
@@ -2963,7 +3061,7 @@ pub async fn run_prompt_task(
                                 &turn_id,
                                 agent,
                                 source,
-                                PromptOutcome::AgentExited,
+                                exited_outcome(kind),
                                 requeue_batch_if_queue(&ctx, batch),
                             );
                             return;
@@ -2981,7 +3079,7 @@ pub async fn run_prompt_task(
                         &turn_id,
                         agent,
                         source,
-                        PromptOutcome::Timeout(TimeoutKind::Idle),
+                        PromptOutcome::Timeout(kind),
                         requeue_batch_if_queue(&ctx, batch),
                     );
                     return;
@@ -3508,17 +3606,16 @@ pub async fn run_prompt_task(
                 requeue_batch_if_queue(&ctx, batch),
             );
         }
-        Err(AcpError::IdleTimeout(_)) => {
+        Err(e @ (AcpError::IdleTimeout(_) | AcpError::Stalled(_))) => {
+            let kind = TimeoutKind::soft(&e);
             tracing::warn!(
                 target: "pool::prompt",
-                "idle timeout ({}s) — cancelling session {session_id}",
+                "{e} (idle timeout {}s) — cancelling session {session_id}",
                 ctx.idle_timeout.as_secs()
             );
-            match agent
-                .acp
-                .cancel_with_cleanup(&session_id, ctx.idle_timeout)
-                .await
-            {
+            let cancel = cancel_soft_timeout(&mut agent.acp, &ctx, &session_id, kind).await;
+            let kind = confirm_stall_stop(kind, &cancel, &mut agent.acp, &ctx).await;
+            match cancel {
                 Ok(stop_reason) => {
                     log_stop_reason(&source, &stop_reason);
                     let usage = agent.acp.take_turn_usage();
@@ -3538,7 +3635,7 @@ pub async fn run_prompt_task(
                         &turn_id,
                         agent,
                         source,
-                        PromptOutcome::Timeout(TimeoutKind::Idle),
+                        PromptOutcome::Timeout(kind),
                         requeue_batch_if_queue(&ctx, batch),
                     );
                 }
@@ -3564,7 +3661,7 @@ pub async fn run_prompt_task(
                         &turn_id,
                         agent,
                         source,
-                        PromptOutcome::AgentExited,
+                        exited_outcome(kind),
                         requeue_batch_if_queue(&ctx, batch),
                     );
                 }
@@ -3589,7 +3686,7 @@ pub async fn run_prompt_task(
                         &turn_id,
                         agent,
                         source,
-                        PromptOutcome::Timeout(TimeoutKind::Idle),
+                        PromptOutcome::Timeout(kind),
                         requeue_batch_if_queue(&ctx, batch),
                     );
                 }
@@ -7832,6 +7929,262 @@ done"#
         assert!(!next_wire.contains(&new_event_id));
     }
 
+    /// Run one channel turn armed with a 300 ms rule A through
+    /// [`run_prompt_task`] against the fake ACP `script`, reaping with
+    /// `reap`. Returns the result and how long the task took.
+    pub(crate) async fn run_stalled_turn(
+        script: &str,
+        reap: ReapAcp,
+    ) -> (PromptResult, std::time::Duration) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind context server");
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = vec![0; 16 * 1024];
+                let _ = socket.read(&mut request).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]",
+                    )
+                    .await;
+            }
+        });
+
+        let channel_id = Uuid::new_v4();
+        let event = EventBuilder::new(Kind::Custom(9), "work")
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+        let batch = FlushBatch {
+            channel_id,
+            scope: conv(channel_id),
+            events: vec![crate::queue::BatchEvent {
+                edit: None,
+                event,
+                prompt_tag: "test".into(),
+                received_at: std::time::Instant::now(),
+            }],
+            cancelled_events: vec![],
+            cancel_reason: None,
+        };
+        let acp = AcpClient::spawn("bash", &["-c".into(), script.into()], &[], false)
+            .await
+            .expect("spawn fake ACP");
+        let mut agent = OwnedAgent {
+            index: 0,
+            acp,
+            state: SessionState::default(),
+            model_capabilities: None,
+            desired_model: None,
+            model_overridden: false,
+            desired_model_request_id: None,
+            desired_model_pending_ack: false,
+            startup_effort: None,
+            agent_name: "stall-test-agent".into(),
+            goose_system_prompt_supported: None,
+            protocol_version: 1,
+        };
+        agent
+            .state
+            .sessions
+            .insert(conv(channel_id), "live-session".into());
+        agent
+            .state
+            .deliveries
+            .insert(conv(channel_id), ChannelDeliveryState::default());
+
+        let mut ctx = make_prompt_context_no_owner();
+        ctx.stall = Some(crate::stall::StallConfig {
+            silence: Duration::from_millis(300),
+            tool: Duration::from_secs(10),
+            min_cpu: Duration::from_millis(500),
+            min_io_bytes: 65536,
+            sample_every: Duration::from_millis(100),
+            window: Duration::from_millis(400),
+        });
+        ctx.reap = reap;
+        ctx.idle_timeout = Duration::from_secs(20);
+        ctx.max_turn_duration = Duration::from_secs(60);
+        ctx.rest_client.base_url = base_url.clone();
+        ctx.channel_info = ChannelInfoResolver::new(
+            HashMap::from([(
+                channel_id,
+                crate::relay::ChannelInfo {
+                    name: "test-dm".into(),
+                    channel_type: "dm".into(),
+                    description: None,
+                },
+            )]),
+            RestClient {
+                http: reqwest::Client::new(),
+                base_url,
+                keys: ctx.agent_keys.clone(),
+                auth_tag_json: None,
+            },
+        );
+        let (result_tx, mut result_rx) = mpsc::unbounded_channel();
+        let started = std::time::Instant::now();
+        run_prompt_task(
+            agent,
+            Some(batch),
+            None,
+            Arc::new(ctx),
+            result_tx,
+            None,
+            "stall-turn".into(),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        let result = result_rx.recv().await.expect("prompt result");
+        server.abort();
+        (result, elapsed)
+    }
+
+    fn outcome_label(outcome: &PromptOutcome) -> String {
+        match outcome {
+            PromptOutcome::Timeout(kind) => format!("Timeout({kind:?})"),
+            PromptOutcome::AgentExited => "AgentExited".into(),
+            PromptOutcome::Error(e) => format!("Error({e})"),
+            _ => "another outcome".into(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    static REAP_STARTED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+    #[cfg(target_os = "linux")]
+    fn reap_recording_start(
+        acp: &mut AcpClient,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
+        *REAP_STARTED.lock().unwrap() = Some(std::time::Instant::now());
+        Box::pin(acp.shutdown())
+    }
+
+    /// A stalled agent that stops reading stdin blocks the cancel write; the
+    /// grace still bounds the whole cancel, and the reap starts when it ends.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_blocked_stall_cancel_write_is_reaped_at_the_grace() {
+        // The child never reads stdin and a child of its own fills the pipe
+        // (via /proc), so the harness's cancel write blocks.
+        let mut acp = AcpClient::spawn(
+            "bash",
+            &[
+                "-c".into(),
+                "cat /dev/zero > /proc/$$/fd/0 & sleep 30".into(),
+            ],
+            &[],
+            false,
+        )
+        .await
+        .expect("spawn non-reading ACP");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        acp.mark_prompt_in_flight_for_test();
+        let mut ctx = make_prompt_context_no_owner();
+        ctx.reap = reap_recording_start;
+        let stalled = TimeoutKind::Stalled {
+            kind: crate::stall::StallKind::Silence,
+            stopped: false,
+        };
+        let started = std::time::Instant::now();
+        let cancel = cancel_soft_timeout(&mut acp, &ctx, "live-session", stalled).await;
+        assert!(
+            matches!(cancel, Err(AcpError::CancelDrainTimeout(_))),
+            "{cancel:?}"
+        );
+        let kind = confirm_stall_stop(stalled, &cancel, &mut acp, &ctx).await;
+        let reap_at = REAP_STARTED
+            .lock()
+            .unwrap()
+            .expect("reap started")
+            .duration_since(started);
+        assert!(
+            reap_at >= CONTROL_CANCEL_GRACE
+                && reap_at < CONTROL_CANCEL_GRACE + Duration::from_secs(1),
+            "reap began at {reap_at:?}"
+        );
+        assert_eq!(
+            kind,
+            TimeoutKind::Stalled {
+                kind: crate::stall::StallKind::Silence,
+                stopped: true,
+            }
+        );
+    }
+
+    /// A turn armed with the stall rule that goes silent is stopped as
+    /// `Timeout(Stalled)`, both when the cancel drains and when the agent
+    /// dies during the cancel, so the batch is dropped with the stall notice
+    /// rather than retried. Both count as a confirmed stop.
+    #[tokio::test]
+    async fn silent_armed_turn_reports_a_stall() {
+        // Read the prompt, stay silent, then answer the cancel (or die).
+        let cases = [
+            (
+                "cancel drains",
+                r#"IFS= read -r line; IFS= read -r line
+printf '%s\n' '{"jsonrpc":"2.0","id":0,"result":{"stopReason":"cancelled"}}'
+sleep 30"#,
+            ),
+            (
+                "agent exits during cancel",
+                "IFS= read -r line; IFS= read -r line; exit 0",
+            ),
+        ];
+        for (name, script) in cases {
+            let (result, elapsed) = run_stalled_turn(script, reap_acp).await;
+            assert!(
+                matches!(
+                    result.outcome,
+                    PromptOutcome::Timeout(TimeoutKind::Stalled {
+                        kind: crate::stall::StallKind::Silence,
+                        stopped: true,
+                    })
+                ),
+                "{name}: expected a confirmed rule-A stall, got {}",
+                outcome_label(&result.outcome)
+            );
+            assert!(
+                elapsed < Duration::from_secs(10),
+                "{name}: the stall must fire long before the idle timeout"
+            );
+            let mut agent = result.agent;
+            agent.acp.shutdown().await;
+        }
+    }
+
+    /// An agent that ignores the stall's cancel but keeps streaming frames
+    /// gets only the cancel grace, not the turn's remaining hard cap: its
+    /// process is reaped once the grace runs out.
+    #[tokio::test]
+    async fn a_stall_cancel_is_bounded_by_the_grace_despite_frames() {
+        let frame = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"live-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"."}}}}"#;
+        let script = format!(
+            "IFS= read -r line; IFS= read -r line\nwhile :; do printf '%s\\n' '{frame}'; sleep 0.2; done"
+        );
+        let (result, elapsed) = run_stalled_turn(&script, reap_acp).await;
+        assert!(
+            matches!(
+                result.outcome,
+                PromptOutcome::Timeout(TimeoutKind::Stalled { stopped: true, .. })
+            ),
+            "expected a reaped stall, got {}",
+            outcome_label(&result.outcome)
+        );
+        // 300 ms to the stall plus the 5 s grace, far below the 20 s idle
+        // timeout and the 60 s cap.
+        assert!(
+            elapsed >= CONTROL_CANCEL_GRACE
+                && elapsed < CONTROL_CANCEL_GRACE + Duration::from_secs(4),
+            "{elapsed:?}"
+        );
+        let mut agent = result.agent;
+        agent.acp.shutdown().await;
+    }
+
     #[tokio::test]
     async fn late_successful_steer_ack_excludes_event_from_next_channel_wire_prompt() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -9259,6 +9612,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
             PromptOutcome::AgentExited => "AgentExited",
             PromptOutcome::Timeout(TimeoutKind::Idle) => "Timeout(Idle)",
             PromptOutcome::Timeout(TimeoutKind::Hard { .. }) => "Timeout(Hard)",
+            PromptOutcome::Timeout(TimeoutKind::Stalled { .. }) => "Timeout(Stalled)",
             PromptOutcome::CancelDrainTimeout(_) => "CancelDrainTimeout",
             PromptOutcome::Error(_) => "Error",
             PromptOutcome::ProjectContextIndeterminate(_) => "ProjectContextIndeterminate",
@@ -10458,6 +10812,8 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
     ) -> PromptContext {
         use crate::relay::RestClient;
         PromptContext {
+            stall: None,
+            reap: reap_acp,
             mcp_servers: vec![],
             initial_message: None,
             idle_timeout: Duration::from_secs(60),

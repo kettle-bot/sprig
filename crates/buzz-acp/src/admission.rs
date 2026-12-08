@@ -83,9 +83,11 @@ pub const TEXT_REJECTED: &str =
 pub const TEXT_LOST: &str =
     "I lost contact with Kettle and stopped this task. Mention me to try again.";
 
-/// The waiting reply's text: with the controller's queue position when known.
+/// The waiting reply's text: with the controller's queue position when known
+/// ("I'm next" when nothing is ahead, kettle#561).
 pub fn waiting_text(ahead: Option<u32>) -> String {
     match ahead {
+        Some(0) => "Waiting for a free slot — I'm next.".to_string(),
         Some(n) => format!("Waiting for a free slot — {n} ahead of me."),
         None => "Waiting for a free slot.".to_string(),
     }
@@ -1390,7 +1392,7 @@ mod tests {
         let fx = r.adm.take_effects();
         let posts = submits(&fx);
         assert_eq!(posts.len(), 1);
-        assert_eq!(posts[0].content, "Waiting for a free slot — 0 ahead of me.");
+        assert_eq!(posts[0].content, "Waiting for a free slot — I'm next.");
     }
 
     #[test]
@@ -1995,5 +1997,7 @@ mod tests {
         .line();
         assert_eq!(line, r#"{"op":"release","lease":"x","reason":"done"}"#);
         assert_eq!(waiting_text(None), "Waiting for a free slot.");
+        assert_eq!(waiting_text(Some(0)), "Waiting for a free slot — I'm next.");
+        assert_eq!(waiting_text(Some(1)), "Waiting for a free slot — 1 ahead of me.");
     }
 }

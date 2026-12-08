@@ -401,6 +401,10 @@ pub struct PromptResult {
     pub outcome: PromptOutcome,
     /// Present on failure in Queue mode, for requeue.
     pub batch: Option<FlushBatch>,
+    /// The worker had to be stopped (it exited, timed out or failed to
+    /// cancel) and its exit was not confirmed: it may still be running, so
+    /// its turn's lease must not be released (the controller fences it).
+    pub stop_unconfirmed: bool,
 }
 
 /// Whether the prompt came from a channel event or a heartbeat.
@@ -2515,8 +2519,25 @@ fn with_canvas(prompt: Option<String>, canvas: Option<&str>) -> Option<String> {
 /// can never trigger the assert.
 ///
 /// On the happy path the read loop has already called `take()`, so this is a no-op.
-fn send_prompt_result(
+/// Whether `outcome` means the worker is being replaced without the turn
+/// having been acknowledged as finished, so its stop must be confirmed
+/// before the turn's lease goes back. (A stall settles this itself.)
+fn needs_confirmed_stop(outcome: &PromptOutcome) -> bool {
+    matches!(
+        outcome,
+        PromptOutcome::AgentExited
+            | PromptOutcome::Timeout(TimeoutKind::Idle | TimeoutKind::Hard { .. })
+            | PromptOutcome::CancelDrainTimeout(_)
+    )
+}
+
+/// Return the agent with the turn's outcome. `reap` is `None` when the agent
+/// acknowledged the end of the turn; otherwise a worker that is being
+/// replaced is reaped first, and the result records whether its exit was
+/// confirmed.
+async fn send_prompt_result(
     result_tx: &mpsc::UnboundedSender<PromptResult>,
+    reap: Option<ReapAcp>,
     turn_id: &str,
     mut agent: OwnedAgent,
     source: PromptSource,
@@ -2524,12 +2545,26 @@ fn send_prompt_result(
     batch: Option<FlushBatch>,
 ) {
     agent.acp.clear_steer_rx();
+    let stop_unconfirmed = match reap {
+        Some(reap) if needs_confirmed_stop(&outcome) => {
+            let confirmed = reap(&mut agent.acp).await;
+            if !confirmed {
+                tracing::error!(
+                    target: "pool::prompt",
+                    "worker exit is unconfirmed — keeping its lease for the controller to fence"
+                );
+            }
+            !confirmed
+        }
+        _ => false,
+    };
     let _ = result_tx.send(PromptResult {
         agent,
         source,
         turn_id: turn_id.to_owned(),
         outcome,
         batch,
+        stop_unconfirmed,
     });
 }
 
@@ -2654,12 +2689,14 @@ pub async fn run_prompt_task(
                 );
                 send_prompt_result(
                     &result_tx,
+                    Some(ctx.reap),
                     &turn_id,
                     agent,
                     source,
                     PromptOutcome::ProjectContextIndeterminate(error.0),
                     requeue_batch_if_queue(&ctx, batch),
-                );
+                )
+                .await;
                 return;
             }
         },
@@ -2842,12 +2879,14 @@ pub async fn run_prompt_task(
                         agent.state.invalidate_all();
                         send_prompt_result(
                             &result_tx,
+                            Some(ctx.reap),
                             &turn_id,
                             agent,
                             source,
                             PromptOutcome::AgentExited,
                             requeue_batch_if_queue(&ctx, batch),
-                        );
+                        )
+                        .await;
                         return;
                     }
                     Err(e) => {
@@ -2855,12 +2894,14 @@ pub async fn run_prompt_task(
                         // so the next retry will re-fetch a fresh revision.
                         send_prompt_result(
                             &result_tx,
+                            Some(ctx.reap),
                             &turn_id,
                             agent,
                             source,
                             PromptOutcome::Error(e),
                             requeue_batch_if_queue(&ctx, batch),
-                        );
+                        )
+                        .await;
                         return;
                     }
                 }
@@ -2899,23 +2940,27 @@ pub async fn run_prompt_task(
                         agent.state.invalidate_all();
                         send_prompt_result(
                             &result_tx,
+                            Some(ctx.reap),
                             &turn_id,
                             agent,
                             source,
                             PromptOutcome::AgentExited,
                             None,
-                        );
+                        )
+                        .await;
                         return;
                     }
                     Err(e) => {
                         send_prompt_result(
                             &result_tx,
+                            Some(ctx.reap),
                             &turn_id,
                             agent,
                             source,
                             PromptOutcome::Error(e),
                             None,
-                        );
+                        )
+                        .await;
                         return;
                     }
                 }
@@ -3023,12 +3068,14 @@ pub async fn run_prompt_task(
                     agent.state.invalidate_all();
                     send_prompt_result(
                         &result_tx,
+                        Some(ctx.reap),
                         &turn_id,
                         agent,
                         source,
                         PromptOutcome::AgentExited,
                         requeue_batch_if_queue(&ctx, batch),
-                    );
+                    )
+                    .await;
                     return;
                 }
                 Err(e @ (AcpError::IdleTimeout(_) | AcpError::Stalled(_))) => {
@@ -3040,6 +3087,7 @@ pub async fn run_prompt_task(
                     );
                     let cancel = cancel_soft_timeout(&mut agent.acp, &ctx, &session_id, kind).await;
                     let kind = confirm_stall_stop(kind, &cancel, &mut agent.acp, &ctx).await;
+                    let acknowledged = cancel.is_ok();
                     match cancel {
                         Ok(stop_reason) => {
                             let usage = agent.acp.take_turn_usage();
@@ -3058,12 +3106,14 @@ pub async fn run_prompt_task(
                             agent.state.invalidate_all();
                             send_prompt_result(
                                 &result_tx,
+                                Some(ctx.reap),
                                 &turn_id,
                                 agent,
                                 source,
                                 exited_outcome(kind),
                                 requeue_batch_if_queue(&ctx, batch),
-                            );
+                            )
+                            .await;
                             return;
                         }
                         Err(e) => {
@@ -3076,12 +3126,14 @@ pub async fn run_prompt_task(
                     }
                     send_prompt_result(
                         &result_tx,
+                        (!acknowledged).then_some(ctx.reap),
                         &turn_id,
                         agent,
                         source,
                         PromptOutcome::Timeout(kind),
                         requeue_batch_if_queue(&ctx, batch),
-                    );
+                    )
+                    .await;
                     return;
                 }
                 Err(AcpError::HardTimeout { silence }) => {
@@ -3094,12 +3146,14 @@ pub async fn run_prompt_task(
                     agent.state.invalidate_all();
                     send_prompt_result(
                         &result_tx,
+                        Some(ctx.reap),
                         &turn_id,
                         agent,
                         source,
                         PromptOutcome::Timeout(TimeoutKind::Hard { recently_active }),
                         requeue_batch_if_queue(&ctx, batch),
-                    );
+                    )
+                    .await;
                     return;
                 }
                 Err(e) => {
@@ -3110,12 +3164,14 @@ pub async fn run_prompt_task(
                     agent.state.invalidate(&source);
                     send_prompt_result(
                         &result_tx,
+                        Some(ctx.reap),
                         &turn_id,
                         agent,
                         source,
                         PromptOutcome::Error(e),
                         requeue_batch_if_queue(&ctx, batch),
-                    );
+                    )
+                    .await;
                     return;
                 }
             }
@@ -3264,12 +3320,14 @@ pub async fn run_prompt_task(
         tracing::error!("run_prompt_task: no batch and no prompt_text — returning agent");
         send_prompt_result(
             &result_tx,
+            Some(ctx.reap),
             &turn_id,
             agent,
             source,
             PromptOutcome::Error(AcpError::Protocol("no batch and no prompt_text".into())),
             None,
-        );
+        )
+        .await;
         return;
     };
 
@@ -3399,12 +3457,13 @@ pub async fn run_prompt_task(
                                 .await;
                                 send_prompt_result(
                                     &result_tx,
+                                    Some(ctx.reap),
                                     &turn_id,
                                     agent,
                                     source,
                                     PromptOutcome::Cancelled,
                                     retry_batch,
-                                );
+                                ).await;
                                 return;
                             }
                             Err(error) => {
@@ -3435,12 +3494,13 @@ pub async fn run_prompt_task(
                                 .await;
                                 send_prompt_result(
                                     &result_tx,
+                                    Some(ctx.reap),
                                     &turn_id,
                                     agent,
                                     source,
                                     failure.outcome,
                                     failure.retry_batch,
-                                );
+                                ).await;
                                 return;
                             }
                         }
@@ -3501,12 +3561,13 @@ pub async fn run_prompt_task(
                         .await;
                         send_prompt_result(
                             &result_tx,
+                            Some(ctx.reap),
                             &turn_id,
                             agent,
                             source,
                             PromptOutcome::Ok(StopReason::EndTurn),
                             None, // turn succeeded — batch was processed, no requeue
-                        );
+                        ).await;
                         return;
                     }
                 }
@@ -3577,12 +3638,14 @@ pub async fn run_prompt_task(
 
             send_prompt_result(
                 &result_tx,
+                Some(ctx.reap),
                 &turn_id,
                 agent,
                 source,
                 PromptOutcome::Ok(stop_reason),
                 None,
-            );
+            )
+            .await;
         }
         Err(AcpError::AgentExited) => {
             tracing::error!(target: "pool::prompt", "agent {} exited during prompt", agent.index);
@@ -3599,12 +3662,14 @@ pub async fn run_prompt_task(
             .await;
             send_prompt_result(
                 &result_tx,
+                Some(ctx.reap),
                 &turn_id,
                 agent,
                 source,
                 PromptOutcome::AgentExited,
                 requeue_batch_if_queue(&ctx, batch),
-            );
+            )
+            .await;
         }
         Err(e @ (AcpError::IdleTimeout(_) | AcpError::Stalled(_))) => {
             let kind = TimeoutKind::soft(&e);
@@ -3632,12 +3697,14 @@ pub async fn run_prompt_task(
                     // session state will be discarded with the old agent.
                     send_prompt_result(
                         &result_tx,
+                        None,
                         &turn_id,
                         agent,
                         source,
                         PromptOutcome::Timeout(kind),
                         requeue_batch_if_queue(&ctx, batch),
-                    );
+                    )
+                    .await;
                 }
                 Err(AcpError::AgentExited) => {
                     tracing::error!(
@@ -3658,12 +3725,14 @@ pub async fn run_prompt_task(
                     .await;
                     send_prompt_result(
                         &result_tx,
+                        Some(ctx.reap),
                         &turn_id,
                         agent,
                         source,
                         exited_outcome(kind),
                         requeue_batch_if_queue(&ctx, batch),
-                    );
+                    )
+                    .await;
                 }
                 Err(e) => {
                     tracing::error!(
@@ -3683,12 +3752,14 @@ pub async fn run_prompt_task(
                     .await;
                     send_prompt_result(
                         &result_tx,
+                        Some(ctx.reap),
                         &turn_id,
                         agent,
                         source,
                         PromptOutcome::Timeout(kind),
                         requeue_batch_if_queue(&ctx, batch),
-                    );
+                    )
+                    .await;
                 }
             }
         }
@@ -3712,12 +3783,14 @@ pub async fn run_prompt_task(
             .await;
             send_prompt_result(
                 &result_tx,
+                Some(ctx.reap),
                 &turn_id,
                 agent,
                 source,
                 PromptOutcome::Timeout(TimeoutKind::Hard { recently_active }),
                 requeue_batch_if_queue(&ctx, batch),
-            );
+            )
+            .await;
         }
         Err(e) => {
             tracing::error!(target: "pool::prompt", "session_prompt error: {e}");
@@ -3739,12 +3812,14 @@ pub async fn run_prompt_task(
             .await;
             send_prompt_result(
                 &result_tx,
+                Some(ctx.reap),
                 &turn_id,
                 agent,
                 source,
                 PromptOutcome::Error(e),
                 requeue_batch_if_queue(&ctx, batch),
-            );
+            )
+            .await;
         }
     }
     // _reaction_guard drops here → spawns clear_reactions for all exit paths.
@@ -7936,6 +8011,35 @@ done"#
         script: &str,
         reap: ReapAcp,
     ) -> (PromptResult, std::time::Duration) {
+        run_turn(
+            script,
+            reap,
+            |ctx, _| {
+                ctx.stall = Some(crate::stall::StallConfig {
+                    silence: Duration::from_millis(300),
+                    tool: Duration::from_secs(10),
+                    min_cpu: Duration::from_millis(500),
+                    min_io_bytes: 65536,
+                    sample_every: Duration::from_millis(100),
+                    window: Duration::from_millis(400),
+                });
+            },
+            None,
+        )
+        .await
+    }
+
+    /// Run one channel turn through [`run_prompt_task`] against the fake
+    /// ACP `script` (an existing session, so the first line it reads is the
+    /// prompt), reaping with `reap`; `configure` adjusts the context and the
+    /// agent; `control` is sent 300 ms into the turn. Returns
+    /// the result and how long the task took.
+    pub(crate) async fn run_turn(
+        script: &str,
+        reap: ReapAcp,
+        configure: impl FnOnce(&mut PromptContext, &mut OwnedAgent),
+        control: Option<ControlSignal>,
+    ) -> (PromptResult, std::time::Duration) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -7997,17 +8101,10 @@ done"#
             .insert(conv(channel_id), ChannelDeliveryState::default());
 
         let mut ctx = make_prompt_context_no_owner();
-        ctx.stall = Some(crate::stall::StallConfig {
-            silence: Duration::from_millis(300),
-            tool: Duration::from_secs(10),
-            min_cpu: Duration::from_millis(500),
-            min_io_bytes: 65536,
-            sample_every: Duration::from_millis(100),
-            window: Duration::from_millis(400),
-        });
         ctx.reap = reap;
         ctx.idle_timeout = Duration::from_secs(20);
         ctx.max_turn_duration = Duration::from_secs(60);
+        configure(&mut ctx, &mut agent);
         ctx.rest_client.base_url = base_url.clone();
         ctx.channel_info = ChannelInfoResolver::new(
             HashMap::from([(
@@ -8026,6 +8123,14 @@ done"#
             },
         );
         let (result_tx, mut result_rx) = mpsc::unbounded_channel();
+        let control_rx = control.map(|signal| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let _ = tx.send(signal);
+            });
+            rx
+        });
         let started = std::time::Instant::now();
         run_prompt_task(
             agent,
@@ -8033,7 +8138,7 @@ done"#
             None,
             Arc::new(ctx),
             result_tx,
-            None,
+            control_rx,
             "stall-turn".into(),
         )
         .await;
@@ -10129,12 +10234,14 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
         let source = PromptSource::Heartbeat;
         send_prompt_result(
             &result_tx,
+            None,
             "test-turn-id",
             agent,
             source,
             PromptOutcome::Error(AcpError::Protocol("simulated session-create error".into())),
             None,
-        );
+        )
+        .await;
 
         // Receive the PromptResult back from the channel.
         let mut result = result_rx.recv().await.expect("PromptResult must be sent");
@@ -10190,12 +10297,14 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
         let source = PromptSource::Heartbeat;
         send_prompt_result(
             &result_tx,
+            None,
             "test-turn-id",
             agent,
             source,
             PromptOutcome::Ok(StopReason::EndTurn),
             None,
-        );
+        )
+        .await;
 
         let mut result = result_rx.recv().await.expect("PromptResult must be sent");
 

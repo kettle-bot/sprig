@@ -1,0 +1,325 @@
+{
+ "version": 1,
+ "limits": {
+  "max_bytes": 4194304,
+  "max_elements": 50000,
+  "max_depth": 32,
+  "max_attr_bytes": 1048576
+ },
+ "note": "Shared corpus for the SVG validator (#542): hostd/internal/svgsafe (Go) and the kettle-app TS port must return the same verdict and code for every file. too_large (over max_bytes) is tested in code, not stored here.",
+ "cases": [
+  {
+   "file": "pass-recraft-v4.1-vector.svg",
+   "verdict": "pass",
+   "c2pa_present": true,
+   "note": "Recraft v4.1 vector output from the #522 spike, byte-for-byte; carries a C2PA manifest hard-bound to these bytes"
+  },
+  {
+   "file": "pass-local-gradient.svg",
+   "verdict": "pass",
+   "c2pa_present": false,
+   "note": "url(#id) in fill and style, href to a local gradient"
+  },
+  {
+   "file": "pass-xml-decl-text.svg",
+   "verdict": "pass",
+   "c2pa_present": false,
+   "note": "XML declaration, text, clip path, transforms"
+  },
+  {
+   "file": "pass-c2pa-minimal.svg",
+   "verdict": "pass",
+   "c2pa_present": true,
+   "note": "smallest manifest that counts as present: base64 of a JUMBF box"
+  },
+  {
+   "file": "refuse-script.svg",
+   "verdict": "refuse",
+   "code": "element_not_allowed"
+  },
+  {
+   "file": "refuse-onload.svg",
+   "verdict": "refuse",
+   "code": "attribute_not_allowed"
+  },
+  {
+   "file": "refuse-foreignobject.svg",
+   "verdict": "refuse",
+   "code": "element_not_allowed"
+  },
+  {
+   "file": "refuse-use-external.svg",
+   "verdict": "refuse",
+   "code": "element_not_allowed"
+  },
+  {
+   "file": "refuse-use-local.svg",
+   "verdict": "refuse",
+   "code": "element_not_allowed",
+   "note": "use is out entirely: nested use is a render-time amplification"
+  },
+  {
+   "file": "refuse-image-external.svg",
+   "verdict": "refuse",
+   "code": "element_not_allowed"
+  },
+  {
+   "file": "refuse-image-data-svg.svg",
+   "verdict": "refuse",
+   "code": "element_not_allowed",
+   "note": "nested SVG in image via data:"
+  },
+  {
+   "file": "refuse-href-data-gradient.svg",
+   "verdict": "refuse",
+   "code": "data_uri"
+  },
+  {
+   "file": "refuse-fill-data-url.svg",
+   "verdict": "refuse",
+   "code": "data_uri"
+  },
+  {
+   "file": "refuse-href-external-gradient.svg",
+   "verdict": "refuse",
+   "code": "href_not_local"
+  },
+  {
+   "file": "refuse-href-local-on-rect.svg",
+   "verdict": "refuse",
+   "code": "attribute_not_allowed",
+   "note": "href only on gradients"
+  },
+  {
+   "file": "refuse-href-js-charref.svg",
+   "verdict": "refuse",
+   "code": "href_not_local",
+   "note": "character reference decoded before the check"
+  },
+  {
+   "file": "refuse-href-rebound-prefix.svg",
+   "verdict": "refuse",
+   "code": "href_not_local",
+   "note": "any prefix bound to the xlink namespace"
+  },
+  {
+   "file": "refuse-xlink-show.svg",
+   "verdict": "refuse",
+   "code": "attribute_not_allowed"
+  },
+  {
+   "file": "refuse-style-attr-url.svg",
+   "verdict": "refuse",
+   "code": "url_not_local"
+  },
+  {
+   "file": "refuse-fill-url-external.svg",
+   "verdict": "refuse",
+   "code": "url_not_local"
+  },
+  {
+   "file": "refuse-mask-url-external.svg",
+   "verdict": "refuse",
+   "code": "url_not_local"
+  },
+  {
+   "file": "refuse-fill-url-uppercase.svg",
+   "verdict": "refuse",
+   "code": "url_not_local"
+  },
+  {
+   "file": "refuse-fill-url-space.svg",
+   "verdict": "refuse",
+   "code": "url_not_local"
+  },
+  {
+   "file": "refuse-fill-url-charref.svg",
+   "verdict": "refuse",
+   "code": "url_not_local",
+   "note": "character reference decoded before the check"
+  },
+  {
+   "file": "refuse-filter-attr.svg",
+   "verdict": "refuse",
+   "code": "attribute_not_allowed"
+  },
+  {
+   "file": "refuse-style-element-import.svg",
+   "verdict": "refuse",
+   "code": "element_not_allowed"
+  },
+  {
+   "file": "refuse-style-element-cdata.svg",
+   "verdict": "refuse",
+   "code": "element_not_allowed"
+  },
+  {
+   "file": "refuse-cdata-in-rect.svg",
+   "verdict": "refuse",
+   "code": "text_not_allowed",
+   "note": "CDATA outside a text element"
+  },
+  {
+   "file": "refuse-css-escape.svg",
+   "verdict": "refuse",
+   "code": "css_not_allowed"
+  },
+  {
+   "file": "refuse-css-comment.svg",
+   "verdict": "refuse",
+   "code": "css_not_allowed"
+  },
+  {
+   "file": "refuse-css-import-in-style-attr.svg",
+   "verdict": "refuse",
+   "code": "css_not_allowed"
+  },
+  {
+   "file": "refuse-css-property-not-allowed.svg",
+   "verdict": "refuse",
+   "code": "css_not_allowed"
+  },
+  {
+   "file": "refuse-css-function-not-allowed.svg",
+   "verdict": "refuse",
+   "code": "css_not_allowed"
+  },
+  {
+   "file": "refuse-js-fill.svg",
+   "verdict": "refuse",
+   "code": "css_not_allowed"
+  },
+  {
+   "file": "refuse-doctype-entity.svg",
+   "verdict": "refuse",
+   "code": "doctype"
+  },
+  {
+   "file": "refuse-a-js-link.svg",
+   "verdict": "refuse",
+   "code": "element_not_allowed"
+  },
+  {
+   "file": "refuse-animate-set.svg",
+   "verdict": "refuse",
+   "code": "element_not_allowed"
+  },
+  {
+   "file": "refuse-pi-stylesheet.svg",
+   "verdict": "refuse",
+   "code": "processing_instruction"
+  },
+  {
+   "file": "refuse-pi-inside.svg",
+   "verdict": "refuse",
+   "code": "processing_instruction"
+  },
+  {
+   "file": "refuse-xml-base.svg",
+   "verdict": "refuse",
+   "code": "attribute_not_allowed"
+  },
+  {
+   "file": "refuse-prefix-script.svg",
+   "verdict": "refuse",
+   "code": "element_not_allowed",
+   "note": "prefix bound to the SVG namespace"
+  },
+  {
+   "file": "refuse-default-ns-rebind.svg",
+   "verdict": "refuse",
+   "code": "element_not_allowed"
+  },
+  {
+   "file": "refuse-unbound-prefix-attr.svg",
+   "verdict": "refuse",
+   "code": "parse_error",
+   "note": "unbound prefix: a namespace error in browsers"
+  },
+  {
+   "file": "refuse-metadata-script.svg",
+   "verdict": "refuse",
+   "code": "metadata_not_allowed"
+  },
+  {
+   "file": "refuse-metadata-rect.svg",
+   "verdict": "refuse",
+   "code": "metadata_not_allowed"
+  },
+  {
+   "file": "refuse-metadata-rdf.svg",
+   "verdict": "refuse",
+   "code": "metadata_not_allowed"
+  },
+  {
+   "file": "refuse-c2pa-attribute.svg",
+   "verdict": "refuse",
+   "code": "metadata_not_allowed"
+  },
+  {
+   "file": "refuse-c2pa-not-base64.svg",
+   "verdict": "refuse",
+   "code": "c2pa_invalid"
+  },
+  {
+   "file": "refuse-c2pa-twice.svg",
+   "verdict": "refuse",
+   "code": "metadata_not_allowed"
+  },
+  {
+   "file": "refuse-duplicate-attribute.svg",
+   "verdict": "refuse",
+   "code": "parse_error"
+  },
+  {
+   "file": "refuse-root-not-svg.svg",
+   "verdict": "refuse",
+   "code": "root_not_svg"
+  },
+  {
+   "file": "refuse-root-wrong-ns.svg",
+   "verdict": "refuse",
+   "code": "root_not_svg",
+   "note": "no SVG namespace: browsers render it as unknown XML"
+  },
+  {
+   "file": "refuse-text-outside-root.svg",
+   "verdict": "refuse",
+   "code": "text_not_allowed"
+  },
+  {
+   "file": "refuse-bom.svg",
+   "verdict": "refuse",
+   "code": "encoding"
+  },
+  {
+   "file": "refuse-latin1-decl.svg",
+   "verdict": "refuse",
+   "code": "encoding"
+  },
+  {
+   "file": "refuse-too-deep.svg",
+   "verdict": "refuse",
+   "code": "too_deep",
+   "note": "depth cap 32"
+  },
+  {
+   "file": "refuse-too-many-elements.svg",
+   "verdict": "refuse",
+   "code": "too_many_elements",
+   "note": "element cap 50000, counted before the parse"
+  },
+  {
+   "file": "refuse-comment-abrupt.svg",
+   "verdict": "refuse",
+   "code": "comment_not_allowed",
+   "note": "one comment as XML, but the HTML parser closes it at <!---> and runs the onerror if inlined (Builder 2 on #569)"
+  },
+  {
+   "file": "refuse-href-nbsp.svg",
+   "verdict": "refuse",
+   "code": "href_not_local",
+   "note": "NBSP is not trimmed: a browser resolves it as a relative path, not #b (Builder 2 on #569)"
+  }
+ ]
+}

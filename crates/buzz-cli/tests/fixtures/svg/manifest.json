@@ -249,7 +249,7 @@
   {
    "file": "refuse-metadata-rdf.svg",
    "verdict": "refuse",
-   "code": "metadata_not_allowed"
+   "code": "namespace_not_allowed"
   },
   {
    "file": "refuse-c2pa-attribute.svg",
@@ -320,6 +320,66 @@
    "verdict": "refuse",
    "code": "href_not_local",
    "note": "NBSP is not trimmed: a browser resolves it as a relative path, not #b (Builder 2 on #569)"
+  },
+  {
+   "file": "pass-xml-decl-plain.svg",
+   "verdict": "pass",
+   "c2pa_present": false,
+   "note": "the plain XML declaration generators write still passes"
+  },
+  {
+   "file": "pass-xml-decl-standalone.svg",
+   "verdict": "pass",
+   "c2pa_present": false,
+   "note": "single quotes, standalone, trailing space: still the XMLDecl grammar"
+  },
+  {
+   "file": "refuse-cdata-prefixed-root.svg",
+   "verdict": "refuse",
+   "code": "root_not_svg",
+   "note": "Builder 2: inlined, s:svg is an HTML element, so CDATA is a bogus comment and the img runs"
+  },
+  {
+   "file": "refuse-prefixed-root-text.svg",
+   "verdict": "refuse",
+   "code": "root_not_svg",
+   "note": "Builder 2: unprefixed text inside a prefixed root, same inline escape"
+  },
+  {
+   "file": "refuse-cdata-title.svg",
+   "verdict": "refuse",
+   "code": "text_not_allowed",
+   "note": "CDATA is refused everywhere, even where SVG foreign content would keep it text"
+  },
+  {
+   "file": "refuse-prefixed-child.svg",
+   "verdict": "refuse",
+   "code": "element_not_allowed",
+   "note": "elements are unprefixed; only the C2PA manifest may carry a prefix"
+  },
+  {
+   "file": "refuse-xml-decl-pseudo-attr.svg",
+   "verdict": "refuse",
+   "code": "processing_instruction",
+   "note": "Builder 2: inlined, <? is a bogus comment ending at the first >, so the img runs"
+  },
+  {
+   "file": "refuse-xml-decl-order.svg",
+   "verdict": "refuse",
+   "code": "processing_instruction",
+   "note": "XMLDecl order is version, encoding, standalone"
+  },
+  {
+   "file": "refuse-namespace-unknown.svg",
+   "verdict": "refuse",
+   "code": "namespace_not_allowed",
+   "note": "a prefix may name only svg, xlink, xml or c2pa"
+  },
+  {
+   "file": "refuse-namespace-too-many.svg",
+   "verdict": "refuse",
+   "code": "namespace_not_allowed",
+   "note": "65 prefixed declarations, over MaxNamespaceDecls"
   }
  ]
 }

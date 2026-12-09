@@ -19,7 +19,7 @@
 //! where Go accepts any Unicode name character. Generated SVGs carry none, and
 //! the difference only ever refuses a file Go would pass.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 
@@ -33,6 +33,8 @@ pub const MAX_ELEMENTS: usize = 50_000;
 pub const MAX_DEPTH: usize = 32;
 /// Cap on one decoded attribute value (a long path `d` is the usual big one).
 pub const MAX_ATTR_BYTES: usize = 1 << 20;
+/// Cap on prefixed namespace declarations in one document.
+pub const MAX_NAMESPACE_DECLS: usize = 64;
 
 const NS_SVG: &str = "http://www.w3.org/2000/svg";
 const NS_XLINK: &str = "http://www.w3.org/1999/xlink";
@@ -65,6 +67,7 @@ pub mod code {
     pub const C2PA: &str = "c2pa_invalid";
     pub const ATTRIBUTE_TOO_LARGE: &str = "attribute_too_large";
     pub const COMMENT: &str = "comment_not_allowed";
+    pub const NAMESPACE: &str = "namespace_not_allowed";
 }
 
 /// Why a file was refused. `detail` names the element or attribute; it never
@@ -105,6 +108,11 @@ pub struct Checked {
     /// base64 starting with a JUMBF box). Its signature is NOT verified.
     pub c2pa_present: bool,
 }
+
+/// Namespaces a prefix may be bound to. Elements are never prefixed (bar the
+/// C2PA manifest), so a prefix only ever names xlink attributes, the
+/// manifest, or an SVG name that the element and attribute checks refuse.
+const PREFIX_NAMESPACES: &[&str] = &[NS_SVG, NS_XLINK, NS_XML, NS_C2PA];
 
 /// Rendered elements and containers. Nothing here loads a resource, runs
 /// script, animates or references another document.
@@ -278,14 +286,16 @@ pub fn check(b: &[u8]) -> Result<Checked, Refusal> {
 
     struct Frame {
         raw: RawName,
-        name: (String, String),
-        scope: Rc<HashMap<String, String>>,
+        name: (Ns, String),
+        bound: Vec<String>,
         manifest: bool,
     }
     let mut stack: Vec<Frame> = Vec::new();
+    let mut scope = Scope::new();
     let (mut seen_root, mut root_closed) = (false, false);
     let mut manifest = String::new();
     let mut elements_seen = 0usize;
+    let mut ns_decls = 0usize;
     let mut lx = Lexer::new(text.as_bytes());
     loop {
         let off = lx.pos;
@@ -300,6 +310,11 @@ pub fn check(b: &[u8]) -> Result<Checked, Refusal> {
                 if target != "xml" || off != 0 {
                     return Err(refuse(code::PROC_INST, &target));
                 }
+                // Anything else in the declaration is markup to an HTML
+                // parser, which ends "<?" at the first ">".
+                if !is_xml_decl(&b[..lx.pos]) {
+                    return Err(refuse(code::PROC_INST, "xml declaration"));
+                }
                 let enc = proc_inst_param(&inst, "encoding");
                 if !enc.is_empty() && !enc.eq_ignore_ascii_case("utf-8") {
                     return Err(refuse(code::ENCODING, &enc));
@@ -311,6 +326,12 @@ pub fn check(b: &[u8]) -> Result<Checked, Refusal> {
             // inlined into HTML.
             Token::Comment => return Err(refuse(code::COMMENT, "")),
             Token::CharData(t) => {
+                // CDATA is text only in XML and SVG foreign content; an HTML
+                // parser elsewhere reads "<![CDATA[" as a bogus comment ending
+                // at the first ">", so markup in it would run if inlined.
+                if b[off..].starts_with(b"<![CDATA[") {
+                    return Err(refuse(code::TEXT, "cdata"));
+                }
                 let Some(top) = stack.last() else {
                     if !t.trim_matches(ASCII_SPACE).is_empty() {
                         return Err(refuse(code::TEXT, "outside root"));
@@ -322,7 +343,7 @@ pub fn check(b: &[u8]) -> Result<Checked, Refusal> {
                     continue;
                 }
                 let text_allowed =
-                    top.name.0 == NS_SVG && TEXT_ELEMENTS.contains(&top.name.1.as_str());
+                    top.name.0.is(NS_SVG) && TEXT_ELEMENTS.contains(&top.name.1.as_str());
                 if !text_allowed && !t.trim_matches(ASCII_SPACE).is_empty() {
                     return Err(refuse(code::TEXT, &top.name.1));
                 }
@@ -339,38 +360,42 @@ pub fn check(b: &[u8]) -> Result<Checked, Refusal> {
                     return Err(refuse(code::ROOT, "second root"));
                 }
                 let parent = stack.last();
-                let parent_scope = match parent {
-                    Some(p) => p.scope.clone(),
-                    None => Rc::new(HashMap::from([("xml".to_string(), NS_XML.to_string())])),
-                };
-                let (scope, el, resolved) = resolve(&name, &attrs, parent_scope)?;
+                let (bound, el, resolved) = resolve(&name, &attrs, &mut scope, &mut ns_decls)?;
                 let mut is_manifest = false;
                 match parent {
                     None => {
-                        if el.0 != NS_SVG || el.1 != "svg" {
+                        // Unprefixed, so an HTML parser also sees an svg
+                        // element and parses its content as SVG.
+                        if !el.0.is(NS_SVG) || el.1 != "svg" || !name.space.is_empty() {
                             return Err(refuse(code::ROOT, &el.1));
                         }
                         seen_root = true;
                     }
                     Some(p) if p.manifest => return Err(refuse(code::METADATA, &el.1)),
-                    Some(p) if p.name.0 == NS_SVG && p.name.1 == "metadata" => {
+                    Some(p) if p.name.0.is(NS_SVG) && p.name.1 == "metadata" => {
                         // The only thing metadata may hold: one opaque C2PA
                         // manifest of base64 text, no elements, no attributes.
-                        if el.0 != NS_C2PA || el.1 != "manifest" || res.c2pa_present {
+                        if !el.0.is(NS_C2PA) || el.1 != "manifest" || res.c2pa_present {
                             return Err(refuse(code::METADATA, &el.1));
                         }
                         is_manifest = true;
                     }
                     Some(_) => {}
                 }
-                if !is_manifest && (el.0 != NS_SVG || !ELEMENTS.contains(&el.1.as_str())) {
+                // Every element but the C2PA manifest is unprefixed: an HTML
+                // parser treats "s:rect" as an unknown HTML element.
+                if !is_manifest
+                    && (!el.0.is(NS_SVG)
+                        || !ELEMENTS.contains(&el.1.as_str())
+                        || !name.space.is_empty())
+                {
                     return Err(refuse(code::ELEMENT, &el.1));
                 }
                 check_attrs(&el, &resolved, is_manifest)?;
                 stack.push(Frame {
                     raw: name,
                     name: el,
-                    scope,
+                    bound,
                     manifest: is_manifest,
                 });
             }
@@ -379,6 +404,7 @@ pub fn check(b: &[u8]) -> Result<Checked, Refusal> {
                     Some(top) if top.raw == name => top,
                     _ => return Err(refuse(code::PARSE, "end tag")),
                 };
+                scope.unbind(&top.bound);
                 if top.manifest {
                     check_manifest(&manifest)?;
                     res.c2pa_present = true;
@@ -398,42 +424,111 @@ pub fn check(b: &[u8]) -> Result<Checked, Refusal> {
     Ok(res)
 }
 
-type Resolved = (
-    Rc<HashMap<String, String>>,
-    (String, String),
-    Vec<((String, String), String)>,
-);
+/// A namespace URI, interned: equal URIs share one id, so comparing or
+/// hashing a resolved name never re-reads a long URI.
+#[derive(Clone, Debug)]
+struct Ns {
+    id: usize,
+    uri: Rc<str>,
+}
 
-/// Apply one start tag's namespace declarations to `parent` and resolve the
+impl Ns {
+    fn is(&self, uri: &str) -> bool {
+        &*self.uri == uri
+    }
+}
+
+/// The in-scope namespace bindings: one table for the whole document, each
+/// prefix mapped to a stack of bindings that an end tag pops. Work per
+/// element is proportional to its own declarations, never to the bindings
+/// already in scope.
+struct Scope {
+    bindings: HashMap<String, Vec<Ns>>,
+    interned: HashMap<Rc<str>, usize>,
+}
+
+impl Scope {
+    fn new() -> Self {
+        let mut s = Scope {
+            bindings: HashMap::new(),
+            interned: HashMap::new(),
+        };
+        let xml = s.intern(NS_XML);
+        s.bindings.insert("xml".to_string(), vec![xml]);
+        s
+    }
+
+    fn intern(&mut self, uri: &str) -> Ns {
+        if let Some((uri, &id)) = self.interned.get_key_value(uri) {
+            return Ns {
+                id,
+                uri: uri.clone(),
+            };
+        }
+        let id = self.interned.len();
+        let uri: Rc<str> = Rc::from(uri);
+        self.interned.insert(uri.clone(), id);
+        Ns { id, uri }
+    }
+
+    fn bind(&mut self, prefix: &str, uri: &str) {
+        let ns = self.intern(uri);
+        self.bindings
+            .entry(prefix.to_string())
+            .or_default()
+            .push(ns);
+    }
+
+    fn get(&self, prefix: &str) -> Option<&Ns> {
+        self.bindings.get(prefix).and_then(|v| v.last())
+    }
+
+    fn unbind(&mut self, prefixes: &[String]) {
+        for p in prefixes {
+            if let Some(v) = self.bindings.get_mut(p) {
+                v.pop();
+            }
+        }
+    }
+}
+
+/// The unbound default namespace: no namespace.
+const NO_NS: &str = "";
+
+type Resolved<'a> = (Vec<String>, (Ns, String), Vec<(Ns, &'a str, &'a str)>);
+
+/// Apply one start tag's namespace declarations to `scope` and resolve the
 /// element and attribute names (Namespaces in XML 1.0). An unbound prefix, a
 /// name with two colons, a duplicate attribute (raw or resolved) or a
-/// reserved-prefix misuse is a parse error, as in a browser.
-fn resolve(
+/// reserved-prefix misuse is a parse error, as in a browser. Returns the
+/// prefixes bound here, for the end tag to unbind.
+fn resolve<'a>(
     t: &RawName,
-    attrs: &[(RawName, String)],
-    parent: Rc<HashMap<String, String>>,
-) -> Result<Resolved, Refusal> {
+    attrs: &'a [(RawName, String)],
+    scope: &mut Scope,
+    ns_decls: &mut usize,
+) -> Result<Resolved<'a>, Refusal> {
     let bad = |d: &str| refuse(code::PARSE, d);
     let valid_name =
         |n: &RawName| !n.local.is_empty() && !n.local.contains(':') && !n.space.contains(':');
-    let mut scope = parent;
     if !valid_name(t) {
         return Err(bad("name"));
     }
-    let mut raw_seen: Vec<&RawName> = Vec::with_capacity(attrs.len());
+    let mut bound = Vec::new();
+    let mut raw_seen: HashSet<(&str, &str)> = HashSet::with_capacity(attrs.len());
     for (n, v) in attrs {
         if !valid_name(n) {
             return Err(bad("name"));
         }
-        if raw_seen.contains(&n) {
+        if !raw_seen.insert((&n.space, &n.local)) {
             return Err(bad(&format!("duplicate {}", n.local)));
         }
-        raw_seen.push(n);
         if n.space.is_empty() && n.local == "xmlns" {
             if v == NS_XML || v == NS_XMLNS {
                 return Err(bad("xmlns"));
             }
-            Rc::make_mut(&mut scope).insert(String::new(), v.clone());
+            scope.bind("", v);
+            bound.push(String::new());
         } else if n.space == "xmlns" {
             if n.local == "xmlns"
                 || v.is_empty()
@@ -442,46 +537,56 @@ fn resolve(
             {
                 return Err(bad(&format!("xmlns:{}", n.local)));
             }
-            Rc::make_mut(&mut scope).insert(n.local.clone(), v.clone());
+            *ns_decls += 1;
+            if !PREFIX_NAMESPACES.contains(&v.as_str()) || *ns_decls > MAX_NAMESPACE_DECLS {
+                return Err(refuse(code::NAMESPACE, &format!("xmlns:{}", n.local)));
+            }
+            scope.bind(&n.local, v);
+            bound.push(n.local.clone());
         }
     }
     let el = if t.space.is_empty() {
-        (scope.get("").cloned().unwrap_or_default(), t.local.clone())
+        match scope.get("") {
+            Some(ns) => ns.clone(),
+            None => scope.intern(NO_NS),
+        }
     } else {
         match scope.get(&t.space) {
-            Some(uri) if t.space != "xmlns" => (uri.clone(), t.local.clone()),
+            Some(ns) if t.space != "xmlns" => ns.clone(),
             _ => return Err(bad("unbound prefix")),
         }
     };
-    let mut out: Vec<((String, String), String)> = Vec::with_capacity(attrs.len());
+    let no_ns = scope.intern(NO_NS);
+    let mut seen: HashSet<(usize, &str)> = HashSet::with_capacity(attrs.len());
+    let mut out = Vec::with_capacity(attrs.len());
     for (n, v) in attrs {
         if (n.space.is_empty() && n.local == "xmlns") || n.space == "xmlns" {
             continue;
         }
         // Unprefixed attributes have no namespace.
-        let space = if n.space.is_empty() {
-            String::new()
+        let ns = if n.space.is_empty() {
+            no_ns.clone()
         } else {
             match scope.get(&n.space) {
-                Some(uri) => uri.clone(),
+                Some(ns) => ns.clone(),
                 None => return Err(bad("unbound prefix")),
             }
         };
-        let key = (space, n.local.clone());
-        if out.iter().any(|(k, _)| *k == key) {
+        if !seen.insert((ns.id, &n.local)) {
             return Err(bad(&format!("duplicate {}", n.local)));
         }
-        out.push((key, v.clone()));
+        out.push((ns, n.local.as_str(), v.as_str()));
     }
-    Ok((scope, el, out))
+    Ok((bound, (el, t.local.clone()), out))
 }
 
 fn check_attrs(
-    el: &(String, String),
-    list: &[((String, String), String)],
+    el: &(Ns, String),
+    list: &[(Ns, &str, &str)],
     manifest: bool,
 ) -> Result<(), Refusal> {
-    for ((space, local), value) in list {
+    for &(ref ns, local, value) in list {
+        let space: &str = &ns.uri;
         if value.len() > MAX_ATTR_BYTES {
             return Err(refuse(code::ATTRIBUTE_TOO_LARGE, local));
         }
@@ -506,7 +611,7 @@ fn check_attrs(
             return Err(refuse(code::ATTRIBUTE, &format!("{space}:{local}")));
         } else if local == "style" {
             check_style(value)?;
-        } else if ATTRS.contains(&local.as_str()) || PROPS.contains(&local.as_str()) {
+        } else if ATTRS.contains(&local) || PROPS.contains(&local) {
             check_value(local, value)?;
         } else {
             return Err(refuse(code::ATTRIBUTE, local));
@@ -1079,6 +1184,56 @@ impl<'a> Lexer<'a> {
     }
 }
 
+/// The XML declaration exactly (XML 1.0 XMLDecl): `<?xml`, version 1.0,
+/// then optional encoding, then optional standalone, then `?>`.
+fn is_xml_decl(b: &[u8]) -> bool {
+    fn space(b: &[u8], i: &mut usize) -> bool {
+        let start = *i;
+        while *i < b.len() && matches!(b[*i], b' ' | b'\t' | b'\r' | b'\n') {
+            *i += 1;
+        }
+        *i > start
+    }
+    // S name S? = S? quoted value; on success `i` is past the closing quote.
+    fn pseudo(b: &[u8], i: &mut usize, name: &[u8], ok: impl Fn(&[u8]) -> bool) -> bool {
+        let mut j = *i;
+        if !space(b, &mut j) || !b[j..].starts_with(name) {
+            return false;
+        }
+        j += name.len();
+        space(b, &mut j);
+        if b.get(j) != Some(&b'=') {
+            return false;
+        }
+        j += 1;
+        space(b, &mut j);
+        let Some(&q) = b.get(j).filter(|&&c| c == b'"' || c == b'\'') else {
+            return false;
+        };
+        let Some(end) = b[j + 1..].iter().position(|&c| c == q) else {
+            return false;
+        };
+        if !ok(&b[j + 1..j + 1 + end]) {
+            return false;
+        }
+        *i = j + 2 + end;
+        true
+    }
+    let enc_name = |v: &[u8]| {
+        v.first().is_some_and(|c| c.is_ascii_alphabetic())
+            && v.iter()
+                .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+    };
+    let mut i = 5;
+    if !b.starts_with(b"<?xml") || !pseudo(b, &mut i, b"version", |v| v == b"1.0") {
+        return false;
+    }
+    pseudo(b, &mut i, b"encoding", enc_name);
+    pseudo(b, &mut i, b"standalone", |v| v == b"yes" || v == b"no");
+    space(b, &mut i);
+    &b[i..] == b"?>"
+}
+
 fn is_name_byte(c: u8) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, b'_' | b':' | b'.' | b'-')
 }
@@ -1219,6 +1374,7 @@ mod tests {
             code::METADATA,
             code::C2PA,
             code::COMMENT,
+            code::NAMESPACE,
         ] {
             assert!(seen.iter().any(|c| c == want), "no fixture for {want}");
         }
@@ -1271,6 +1427,74 @@ mod tests {
         assert_eq!(code_of(deeper.as_bytes()), code::TOO_DEEP);
     }
 
+    /// Inputs built to make namespace and duplicate bookkeeping super-linear
+    /// (Reviewer on #11): they must finish fast and keep their verdicts.
+    fn adversarial_inputs() -> Vec<(&'static str, String, &'static str)> {
+        let budget = MAX_BYTES - 1024;
+        let long_uri = format!("urn:{}", "u".repeat(budget / 2));
+        // A: one element, as many distinct attributes as the byte cap allows.
+        let mut a = String::from(HEAD.trim_end_matches('>'));
+        let mut i = 0;
+        while a.len() < budget {
+            a.push_str(&format!(" a{i}=\"\""));
+            i += 1;
+        }
+        a.push_str("/>");
+        // B: a 2 MB namespace URI, then that prefix on every attribute.
+        let mut b = format!(r#"<svg xmlns="{NS_SVG}" xmlns:p="{long_uri}""#);
+        let mut i = 0;
+        while b.len() < budget {
+            b.push_str(&format!(" p:a{i}=\"\""));
+            i += 1;
+        }
+        b.push_str("/>");
+        // C: a 2 MB URI in scope, then children that each bind a prefix.
+        let mut c = format!(r#"<svg xmlns="{NS_SVG}" xmlns:p="{long_uri}">"#);
+        let mut n = 1;
+        while c.len() < budget && n < MAX_ELEMENTS - 2 {
+            c.push_str(r#"<g xmlns:q="u"/>"#);
+            n += 1;
+        }
+        c.push_str("</svg>");
+        // D: many prefixes in scope, then children that each bind one more.
+        let mut d = format!(r#"<svg xmlns="{NS_SVG}""#);
+        let mut i = 0;
+        while d.len() < budget / 2 {
+            d.push_str(&format!(r#" xmlns:p{i}="u""#));
+            i += 1;
+        }
+        d.push('>');
+        let mut n = 0;
+        while d.len() < budget && n < MAX_ELEMENTS - 3 {
+            d.push_str(r#"<g xmlns:q="u"/>"#);
+            n += 1;
+        }
+        d.push_str("</svg>");
+        vec![
+            ("A distinct attributes", a, code::ATTRIBUTE),
+            ("B long URI on every attribute", b, code::NAMESPACE),
+            ("C long URI in scope, binding children", c, code::NAMESPACE),
+            ("D many prefixes, binding children", d, code::NAMESPACE),
+        ]
+    }
+
+    #[test]
+    fn bookkeeping_stays_linear() {
+        for (name, input, want) in adversarial_inputs() {
+            assert!(input.len() <= MAX_BYTES, "{name}: {} bytes", input.len());
+            let t = std::time::Instant::now();
+            assert_eq!(code_of(input.as_bytes()), want, "{name}");
+            // Generous: linear work here is well under a second even in a
+            // debug build; the quadratic version took minutes or ran out of
+            // memory.
+            assert!(
+                t.elapsed() < std::time::Duration::from_secs(20),
+                "{name}: {:?}",
+                t.elapsed()
+            );
+        }
+    }
+
     #[test]
     fn refusal_detail_bounded() {
         let long = "a".repeat(5000);
@@ -1290,7 +1514,7 @@ mod tests {
             (wrap(r#"<rect fill="&nbsp;"/>"#), code::PARSE),
             (wrap(r#"<rect fill="a<b"/>"#), code::PARSE),
             (wrap("<text>a]]>b</text>"), code::PARSE),
-            (wrap("<text><![CDATA[a<b]]></text>"), "pass"),
+            (wrap("<text><![CDATA[a<b]]></text>"), code::TEXT),
             (wrap("<text>&amp;&lt;</text>"), "pass"),
             // Go needs no space between attributes.
             (wrap(r#"<rect x="1"y="2"/>"#), "pass"),
@@ -1303,7 +1527,19 @@ mod tests {
             ),
             (
                 "<?xml version = \"1.1\"?><svg xmlns=\"http://www.w3.org/2000/svg\"/>".into(),
+                code::PROC_INST,
+            ),
+            (
+                "<?xml version = '1.0'\tstandalone=\"no\"?><svg xmlns=\"http://www.w3.org/2000/svg\"/>".into(),
                 "pass",
+            ),
+            (
+                "<?xml version=\"1.0\" standalone=\"no\" encoding=\"utf-8\"?><svg xmlns=\"http://www.w3.org/2000/svg\"/>".into(),
+                code::PROC_INST,
+            ),
+            (
+                "<?xml version=\"1.0\"encoding=\"utf-8\"?><svg xmlns=\"http://www.w3.org/2000/svg\"/>".into(),
+                code::PROC_INST,
             ),
             (
                 " <?xml version=\"1.0\"?><svg xmlns=\"http://www.w3.org/2000/svg\"/>".into(),

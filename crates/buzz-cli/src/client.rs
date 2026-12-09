@@ -2455,6 +2455,23 @@ mod retry_policy_tests {
         assert_eq!(seen[1], ("text/xml".to_string(), decl));
     }
 
+    /// A raster renamed to `.svg` is that raster: it sniffs as an image and
+    /// takes the ordinary image upload (and the relay's image checks), with
+    /// no SVG check. The promise is that SVG markup is validated, not that
+    /// the extension picks the validator.
+    #[tokio::test]
+    async fn upload_allow_svg_sends_renamed_png_as_png() {
+        let (base, seen) = svg_upload_server().await;
+        let client = test_client(&base);
+        let png: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR<svg onload=x>";
+        let (_d, path) = svg_file("x.svg", png);
+        client.upload_file_allow_svg(&path).await.unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![("image/png".to_string(), png.to_vec())]
+        );
+    }
+
     /// A refused SVG never reaches the relay, and the refusal names the code.
     #[tokio::test]
     async fn upload_allow_svg_refuses_before_any_request() {

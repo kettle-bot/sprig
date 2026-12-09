@@ -5683,6 +5683,73 @@ fn is_auth_error(error: &acp::AcpError) -> bool {
     message.contains("Re-authenticate") || message.contains("API Error: 401")
 }
 
+/// A spent balance that retrying cannot refill (#615, #439 item 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpentBalance {
+    /// The OpenRouter key's own credit limit. On Kettle every OpenRouter key
+    /// is the team's gateway key (hostd only passes host-provided
+    /// `OPENROUTER_*` env), so this is the team's model allowance.
+    KeyLimit,
+    /// The OpenRouter account behind the key is out of credits (402).
+    ProviderCredits,
+    /// Any other provider answered 402: payment is required, but the error
+    /// does not say which balance is empty.
+    ProviderPayment,
+}
+
+impl SpentBalance {
+    fn notice(self) -> &'static str {
+        match self {
+            Self::KeyLimit => {
+                "⚠️ I couldn't do this: the team's model allowance is used up. \
+                 Top up in Credit, then re-send."
+            }
+            Self::ProviderCredits => {
+                "⚠️ I couldn't do this: the model provider's account (OpenRouter) is out \
+                 of credits. Re-send once its credits are topped up."
+            }
+            Self::ProviderPayment => {
+                "⚠️ I couldn't do this: the model provider requires payment (402). \
+                 Check the provider account's billing, then re-send."
+            }
+        }
+    }
+}
+
+/// Classifies a buzz-agent error whose balance is spent, or `None` to keep
+/// the normal retry path.
+///
+/// Only the outer error decides, never text nested in a provider body: a
+/// retryable 429 whose body says "per-key limit exceeded" must still retry.
+/// buzz-agent's `Display` gives `llm: (<model>) <detail>`, and the two
+/// recognised details are exact:
+///
+/// - `403 Forbidden: <json>` whose `error.metadata.scope` is `"key_limit"`:
+///   OpenRouter's reply when a key reaches its credit limit.
+/// - `OpenRouter credits exhausted — check https://openrouter.ai/credits`:
+///   buzz-agent's text for an OpenRouter 402.
+/// - `402 Payment Required…`: the shared provider path's `{status}: {body}`
+///   for any other provider's 402.
+///
+/// A body that fails to parse is not classified: a missed match costs
+/// retries, a false one drops the user's message.
+fn spent_balance(error: &acp::AcpError) -> Option<SpentBalance> {
+    let acp::AcpError::AgentError { message, .. } = error else {
+        return None;
+    };
+    let detail = message.strip_prefix("llm: (")?.split_once(") ")?.1;
+    if detail == "OpenRouter credits exhausted — check https://openrouter.ai/credits" {
+        return Some(SpentBalance::ProviderCredits);
+    }
+    if detail.starts_with("402 Payment Required") {
+        return Some(SpentBalance::ProviderPayment);
+    }
+    let body: serde_json::Value =
+        serde_json::from_str(detail.strip_prefix("403 Forbidden: ")?).ok()?;
+    (body.pointer("/error/metadata/scope")?.as_str()? == "key_limit")
+        .then_some(SpentBalance::KeyLimit)
+}
+
 /// Thread placement for a batch's terminal failure notice.
 ///
 /// Ordinary events keep their own thread tags. An edit follows its verified
@@ -6085,6 +6152,19 @@ fn handle_prompt_result(
                     to apply the new configuration, then re-send your request."
                     .to_string();
                 spawn_failure_notice(rest_client, &batch, content);
+            } else if let Some(spent) = match &result.outcome {
+                PromptOutcome::Error(e) => spent_balance(e),
+                _ => None,
+            } {
+                // A spent balance won't refill between retries; requeueing
+                // only stalls the channel for the whole retry budget.
+                tracing::warn!(
+                    channel_id = %batch.channel_id,
+                    events = batch.events.len(),
+                    ?spent,
+                    "dead-lettering batch immediately — balance used up"
+                );
+                spawn_failure_notice(rest_client, &batch, spent.notice().to_string());
             } else if matches!(&result.outcome, PromptOutcome::Error(e) if is_auth_error(e)) {
                 // Auth errors are non-retryable: the token won't self-repair
                 // between retries, so requeueing only wastes attempt slots and
@@ -13003,6 +13083,22 @@ mod error_outcome_emission_tests {
         edit: Option<queue::ResolvedEdit>,
         lookup: serde_json::Value,
     ) -> (nostr::Event, relay::RestClient, uuid::Uuid) {
+        let raw_error = r#"llm model not found: (gpt-6-astra) 404 Not Found: {"error_code":"NOT_FOUND","message":"'gpt-6-astra' does not exist."}"#;
+        let model_error = AcpError::AgentError {
+            code: -32002,
+            message: raw_error.to_string(),
+        };
+        capture_failure_notice(event, edit, lookup, model_error).await
+    }
+
+    /// Runs `error` through `handle_prompt_result`, asserts the batch was
+    /// dead-lettered (never requeued) and returns the signed notice it posted.
+    async fn capture_failure_notice(
+        event: nostr::Event,
+        edit: Option<queue::ResolvedEdit>,
+        lookup: serde_json::Value,
+        model_error: AcpError,
+    ) -> (nostr::Event, relay::RestClient, uuid::Uuid) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let rest = relay::RestClient {
             http: reqwest::Client::new(),
@@ -13024,12 +13120,15 @@ mod error_outcome_emission_tests {
             cancel_reason: None,
         };
 
-        let raw_error = r#"llm model not found: (gpt-6-astra) 404 Not Found: {"error_code":"NOT_FOUND","message":"'gpt-6-astra' does not exist."}"#;
-        let model_error = AcpError::AgentError {
-            code: -32002,
-            message: raw_error.to_string(),
-        };
         let expected_error = model_error.to_string();
+        let AcpError::AgentError {
+            code: expected_code,
+            ..
+        } = &model_error
+        else {
+            panic!("capture_failure_notice takes an AgentError");
+        };
+        let expected_code = *expected_code;
         let observer = ObserverHandle::in_process();
 
         let agent = dummy_agent(0).await;
@@ -13085,12 +13184,12 @@ mod error_outcome_emission_tests {
         assert_eq!(
             queue.pending_channels(),
             0,
-            "model-not-found must stop immediately — batch must not be requeued"
+            "dead-lettered error must not be requeued"
         );
         assert_eq!(
             queue.queued_event_count(channel_id),
             0,
-            "model-not-found must stop immediately — no events should be pending"
+            "dead-lettered error must leave no events pending"
         );
 
         assert!(
@@ -13104,7 +13203,7 @@ mod error_outcome_emission_tests {
             .filter(|event| event.kind == "turn_error")
             .collect();
         assert_eq!(errors.len(), 1);
-        assert_eq!(errors[0].payload["code"], -32002);
+        assert_eq!(errors[0].payload["code"], expected_code);
         assert_eq!(errors[0].payload["error"], expected_error);
 
         // Capture the real signed notice sent by handle_prompt_result, without a live relay.
@@ -13238,6 +13337,155 @@ mod error_outcome_emission_tests {
         assert_application_error_is_requeued(acp::AcpError::AgentError {
             code: -32002,
             message: "Resource not found: session no longer exists".to_string(),
+        })
+        .await;
+    }
+
+    /// The 403 body OpenRouter returns for a key whose credit limit is spent,
+    /// as it reaches the harness from buzz-agent (`llm:` + model + status).
+    const KEY_LIMIT_ERROR: &str = r#"llm: (anthropic/claude-opus-5.5) 403 Forbidden: {"error":{"message":"Key limit exceeded (total limit). Manage it using https://openrouter.ai/settings/keys","code":403,"metadata":{"scope":"key_limit"}}}"#;
+
+    /// A retryable 429 whose provider body happens to mention a key limit.
+    const RATE_LIMIT_KEY_PHRASE: &str = r#"llm: (z-ai/glm-5.3) exhausted retries: 429 Too Many Requests: {"error":{"message":"per-key limit exceeded, retry shortly","code":429,"metadata":{"scope":"key_limit"}}}"#;
+
+    fn agent_error(message: &str) -> acp::AcpError {
+        acp::AcpError::AgentError {
+            code: -32000,
+            message: message.to_string(),
+        }
+    }
+
+    #[test]
+    fn spent_balance_classifies_only_the_outer_error() {
+        assert_eq!(
+            spent_balance(&agent_error(KEY_LIMIT_ERROR)),
+            Some(SpentBalance::KeyLimit)
+        );
+        assert_eq!(
+            spent_balance(&agent_error(
+                "llm: (z-ai/glm-5.3) OpenRouter credits exhausted — check https://openrouter.ai/credits"
+            )),
+            Some(SpentBalance::ProviderCredits)
+        );
+        assert_eq!(
+            spent_balance(&agent_error(
+                "llm: (gpt-6) 402 Payment Required: insufficient balance"
+            )),
+            Some(SpentBalance::ProviderPayment)
+        );
+        for message in [
+            RATE_LIMIT_KEY_PHRASE,
+            "Usage credits required for 1M context — turn on usage credits",
+            r#"llm: (z-ai/glm-5.3) 403 Forbidden: {"error":{"message":"This model is not available in your region"}}"#,
+            r#"llm: (z-ai/glm-5.3) 403 Forbidden: {"error":{"message":"Key limit exceeded","metadata":{"scope":"region"}}}"#,
+            "llm: (z-ai/glm-5.3) 403 Forbidden: Key limit exceeded (not json)",
+            "llm: (gpt-6) exhausted retries: 500 Internal Server Error: upstream said 402 Payment Required",
+            "Internal error: 402 Payment Required",
+            "llm: (z-ai/glm-5.3) exhausted retries: 503 Service Unavailable: OpenRouter credits exhausted — check https://openrouter.ai/credits",
+            "Internal error: You're out of usage credits.",
+        ] {
+            assert_eq!(
+                spent_balance(&agent_error(message)),
+                None,
+                "must stay retryable: {message}"
+            );
+        }
+        let io = acp::AcpError::Io(std::io::Error::other(KEY_LIMIT_ERROR));
+        assert_eq!(spent_balance(&io), None, "transport errors never classify");
+        assert!(!is_auth_error(&agent_error(KEY_LIMIT_ERROR)));
+    }
+
+    /// A spent allowance dead-letters at once with the top-up notice in the
+    /// request's thread, instead of ten silent backoff retries (#615).
+    #[tokio::test]
+    async fn quota_error_posts_top_up_notice_without_retrying() {
+        let keys = Keys::generate();
+        let root = nostr::EventId::from_byte_array([0xcc; 32]);
+        let parent = nostr::EventId::from_byte_array([0xdd; 32]);
+        let event = EventBuilder::new(Kind::Custom(9), "draw the logo")
+            .tags([
+                nostr::Tag::parse(["e", &root.to_hex(), "", "root"]).unwrap(),
+                nostr::Tag::parse(["e", &parent.to_hex(), "", "reply"]).unwrap(),
+            ])
+            .sign_with_keys(&keys)
+            .unwrap();
+        let error = AcpError::AgentError {
+            code: -32000,
+            message: KEY_LIMIT_ERROR.to_string(),
+        };
+        let (notice, rest, channel_id) =
+            capture_failure_notice(event, None, serde_json::json!([]), error).await;
+        notice.verify().unwrap();
+        assert_eq!(notice.pubkey, rest.keys.public_key());
+        assert_eq!(
+            notice.content,
+            "⚠️ I couldn't do this: the team's model allowance is used up. Top up in Credit, then re-send."
+        );
+        let tags = serde_json::to_value(&notice.tags).unwrap();
+        assert!(tags
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tag| tag[0] == "h" && tag[1] == channel_id.to_string()));
+        let threading = queue::parse_thread_tags(&notice);
+        assert_eq!(threading.root_event_id, Some(root.to_hex()));
+        assert_eq!(threading.parent_event_id, Some(parent.to_hex()));
+    }
+
+    /// An OpenRouter 402 points at the provider, not at Kettle Credit.
+    #[tokio::test]
+    async fn provider_credits_error_posts_provider_notice_without_retrying() {
+        let event = EventBuilder::new(Kind::Custom(9), "hi")
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+        let (notice, _, _) = capture_failure_notice(
+            event,
+            None,
+            serde_json::json!([]),
+            agent_error(
+                "llm: (z-ai/glm-5.3) OpenRouter credits exhausted — check https://openrouter.ai/credits",
+            ),
+        )
+        .await;
+        notice.verify().unwrap();
+        assert_eq!(
+            notice.content,
+            "⚠️ I couldn't do this: the model provider's account (OpenRouter) is out of credits. Re-send once its credits are topped up."
+        );
+    }
+
+    /// Another provider's 402 gets a neutral payment notice, not Kettle Credit.
+    #[tokio::test]
+    async fn provider_payment_error_posts_neutral_notice_without_retrying() {
+        let event = EventBuilder::new(Kind::Custom(9), "hi")
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+        let (notice, _, _) = capture_failure_notice(
+            event,
+            None,
+            serde_json::json!([]),
+            agent_error("llm: (gpt-6) 402 Payment Required: insufficient balance"),
+        )
+        .await;
+        notice.verify().unwrap();
+        assert_eq!(
+            notice.content,
+            "⚠️ I couldn't do this: the model provider requires payment (402). Check the provider account's billing, then re-send."
+        );
+    }
+
+    /// A 429 whose body mentions a key limit is still a rate limit: retried.
+    #[tokio::test]
+    async fn rate_limit_with_key_limit_phrase_is_requeued() {
+        assert_application_error_is_requeued(agent_error(RATE_LIMIT_KEY_PHRASE)).await;
+    }
+
+    /// A 403 that is not a spent key limit keeps the retry path.
+    #[tokio::test]
+    async fn non_quota_forbidden_error_is_requeued() {
+        assert_application_error_is_requeued(acp::AcpError::AgentError {
+            code: -32000,
+            message: r#"llm: (z-ai/glm-5.3) 403 Forbidden: {"error":{"message":"This model is not available in your region"}}"#.to_string(),
         })
         .await;
     }

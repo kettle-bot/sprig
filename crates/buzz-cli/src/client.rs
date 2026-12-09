@@ -69,6 +69,16 @@ const ALLOWED_MIMES: &[&str] = &[
     "video/mp4",
 ];
 
+/// A `.svg` path whose bytes sniff as plain XML or as nothing: the only
+/// shape `upload_file_allow_svg` sends through the SVG check. An SVG with an
+/// XML declaration sniffs as `text/xml`; one without as no type at all.
+fn is_svg_candidate(file_path: &str, sniffed: &str) -> bool {
+    let is_svg = std::path::Path::new(file_path)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg"));
+    is_svg && matches!(sniffed, "text/xml" | "application/octet-stream")
+}
+
 /// Maximum file size for image uploads (50 MB).
 const MAX_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
 
@@ -1205,6 +1215,24 @@ impl BuzzClient {
     /// Upload a file to the relay's Blossom endpoint.
     /// Returns a BlobDescriptor on success.
     pub async fn upload_file(&self, file_path: &str) -> Result<BlobDescriptor, CliError> {
+        self.upload_file_inner(file_path, false).await
+    }
+
+    /// Upload like [`Self::upload_file`], and also accept a `.svg` file that
+    /// passes the [`crate::svgsafe`] allowlist (Kettle #542). The bytes are
+    /// sent unchanged; the relay stores them on its generic file path (as
+    /// `text/xml` or `application/octet-stream`) and serves them as an
+    /// attachment. Only `buzz upload file` opts in: a message attachment
+    /// would embed the blob as an image, which the relay will not serve.
+    pub async fn upload_file_allow_svg(&self, file_path: &str) -> Result<BlobDescriptor, CliError> {
+        self.upload_file_inner(file_path, true).await
+    }
+
+    async fn upload_file_inner(
+        &self,
+        file_path: &str,
+        allow_svg: bool,
+    ) -> Result<BlobDescriptor, CliError> {
         // 1. Read file — validate it exists and is a regular file
         let metadata = std::fs::metadata(file_path)
             .map_err(|e| CliError::Other(format!("cannot access {file_path}: {e}")))?;
@@ -1221,7 +1249,12 @@ impl BuzzClient {
             .unwrap_or_else(|| "application/octet-stream".to_string());
 
         if !ALLOWED_MIMES.contains(&mime.as_str()) {
-            return Err(CliError::Usage(format!("unsupported file type: {mime}")));
+            if !(allow_svg && is_svg_candidate(file_path, &mime)) {
+                return Err(CliError::Usage(format!("unsupported file type: {mime}")));
+            }
+            // Validate, never rewrite: what passes is uploaded byte-for-byte.
+            crate::svgsafe::check(&bytes)
+                .map_err(|r| CliError::Usage(format!("svg refused: {r}")))?;
         }
 
         // 3. Size check
@@ -2349,6 +2382,132 @@ mod retry_policy_tests {
             captured[1], captured[2],
             "attempt 2 and 3 must use identical event bytes"
         );
+    }
+
+    /// A relay stand-in for SVG uploads: records each PUT /upload body and
+    /// Content-Type and answers with a generic-file descriptor.
+    /// Each recorded upload: its Content-Type and body.
+    type SeenUploads = Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>;
+
+    async fn svg_upload_server() -> (String, SeenUploads) {
+        let seen: SeenUploads = Arc::default();
+        let app = Router::new()
+            .route(
+                "/upload",
+                axum::routing::put(
+                    |State(seen): State<SeenUploads>,
+                     headers: HeaderMap,
+                     body: axum::body::Bytes| async move {
+                        let ct = headers
+                            .get("content-type")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default()
+                            .to_string();
+                        seen.lock().unwrap().push((ct, body.to_vec()));
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                r#"{"url":"https://relay.test/media/aa.bin","sha256":"aa","size":1,"type":"application/octet-stream","uploaded":0}"#,
+                            ))
+                            .unwrap()
+                    },
+                ),
+            )
+            .with_state(seen.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}"), seen)
+    }
+
+    fn svg_file(name: &str, body: &[u8]) -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        std::fs::write(&path, body).unwrap();
+        (dir, path.to_str().unwrap().to_string())
+    }
+
+    const RECRAFT_SVG: &[u8] = include_bytes!("../tests/fixtures/svg/pass-recraft-v4.1-vector.svg");
+
+    /// Kettle #542: `upload_file_allow_svg` sends a passing .svg byte-for-byte
+    /// (C2PA binding intact), with the type the relay will sniff, with or
+    /// without an XML declaration.
+    #[tokio::test]
+    async fn upload_allow_svg_sends_passing_svg_unchanged() {
+        let (base, seen) = svg_upload_server().await;
+        let client = test_client(&base);
+        let (_d1, recraft) = svg_file("v.SVG", RECRAFT_SVG);
+        client.upload_file_allow_svg(&recraft).await.unwrap();
+        let decl = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/svg/pass-xml-decl-text.svg"),
+        )
+        .unwrap();
+        let (_d2, with_decl) = svg_file("d.svg", &decl);
+        client.upload_file_allow_svg(&with_decl).await.unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(
+            seen[0],
+            ("application/octet-stream".to_string(), RECRAFT_SVG.to_vec())
+        );
+        assert_eq!(seen[1], ("text/xml".to_string(), decl));
+    }
+
+    /// A raster renamed to `.svg` is that raster: it sniffs as an image and
+    /// takes the ordinary image upload (and the relay's image checks), with
+    /// no SVG check. The promise is that SVG markup is validated, not that
+    /// the extension picks the validator.
+    #[tokio::test]
+    async fn upload_allow_svg_sends_renamed_png_as_png() {
+        let (base, seen) = svg_upload_server().await;
+        let client = test_client(&base);
+        let png: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR<svg onload=x>";
+        let (_d, path) = svg_file("x.svg", png);
+        client.upload_file_allow_svg(&path).await.unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![("image/png".to_string(), png.to_vec())]
+        );
+    }
+
+    /// A refused SVG never reaches the relay, and the refusal names the code.
+    #[tokio::test]
+    async fn upload_allow_svg_refuses_before_any_request() {
+        let (base, seen) = svg_upload_server().await;
+        let client = test_client(&base);
+        let (_d, path) = svg_file(
+            "x.svg",
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#,
+        );
+        let err = client.upload_file_allow_svg(&path).await.unwrap_err();
+        assert!(
+            matches!(&err, CliError::Usage(m) if m == "svg refused: element_not_allowed: script"),
+            "{err:?}"
+        );
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    /// SVG stays out everywhere else: the plain `upload_file` (message
+    /// attachments) refuses it, and the SVG path needs the .svg extension.
+    #[tokio::test]
+    async fn svg_needs_the_opt_in_and_the_extension() {
+        let (base, seen) = svg_upload_server().await;
+        let client = test_client(&base);
+        let (_d1, svg) = svg_file("v.svg", RECRAFT_SVG);
+        let err = client.upload_file(&svg).await.unwrap_err();
+        assert!(
+            matches!(&err, CliError::Usage(m) if m.starts_with("unsupported file type")),
+            "{err:?}"
+        );
+        let (_d2, xml) = svg_file("v.xml", RECRAFT_SVG);
+        let err = client.upload_file_allow_svg(&xml).await.unwrap_err();
+        assert!(
+            matches!(&err, CliError::Usage(m) if m.starts_with("unsupported file type")),
+            "{err:?}"
+        );
+        assert!(seen.lock().unwrap().is_empty());
     }
 
     /// `upload_file` uses `with_retry_body` — the full operation including response

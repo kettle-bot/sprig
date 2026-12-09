@@ -4,6 +4,7 @@ mod commands;
 mod error;
 mod help_tree;
 mod links;
+pub mod svgsafe;
 mod validate;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -1897,7 +1898,9 @@ pub enum IssuesCmd {
 
 #[derive(Subcommand)]
 pub enum UploadCmd {
-    /// Upload a file to the relay's Blossom store
+    /// Upload a file to the relay's Blossom store: JPEG, PNG, GIF, WebP or
+    /// MP4, or a .svg that passes the SVG allowlist (sent unchanged, stored as
+    /// a download)
     File {
         /// Path to the file to upload
         #[arg(long)]
